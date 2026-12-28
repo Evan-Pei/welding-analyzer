@@ -1116,20 +1116,6 @@ def blue_pixel_mask(pixels):
     red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     return (blue > 100) & (blue > red + 40) & (blue > green + 40)
 
-def orange_pixels(pixels):
-    rgb = pixels.astype(np.int16)
-    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    chroma = red - blue
-    return ((red >= 70) & (red > green) & (green > blue) & (chroma >= 50) &
-            (4 * (green - blue) >= chroma) & (20 * (green - blue) <= 19 * chroma))
-
-def red_pixels(pixels):
-    rgb = pixels.astype(np.int16)
-    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    chroma = red - np.minimum(green, blue)
-    return ((red >= 70) & (red > green) & (red > blue) & (chroma >= 50) &
-            (4 * np.abs(green - blue) <= chroma))
-
 def generate_region(original, mask, is_weld, rng=None):
     if not mask.any():
         return original.copy(), None
@@ -1210,86 +1196,6 @@ def generate_weld(original, selected):
 def generate_background(original, mask):
     return generate_region(original, mask, False)
 
-def adjust_weld_similarity(original, generated, selected):
-    source = original[selected].astype(np.int16)
-    current = generated[selected].astype(np.int16)
-    if rgb_similarity(source, current) <= 95:
-        return generated
-    blue = blue_pixel_mask(current)
-    unchanged_cost = np.abs(current[~blue] - source[~blue]).sum()
-    targets = (np.array([0, 0, 101], dtype=np.int16),
-               np.array([0, 0, 255], dtype=np.int16))
-    target = max(targets, key=lambda value: np.abs(source[blue] - value).sum())
-    target_cost = 0.052 * source.size * 255
-    minimum_cost = 0.05 * source.size * 255
-    low, high = 0.0, 1.0
-    best = None
-    best_error = float('inf')
-    for _ in range(24):
-        factor = (low + high) / 2
-        pixels = np.rint(current[blue] + (target - current[blue]) * factor).astype(np.int16)
-        pixels[:, :2] = np.minimum(pixels[:, :2], pixels[:, 2, None] - 41)
-        cost = unchanged_cost + np.abs(pixels - source[blue]).sum()
-        if cost >= minimum_cost and abs(cost - target_cost) < best_error:
-            best, best_error = pixels, abs(cost - target_cost)
-        if cost < target_cost:
-            low = factor
-        else:
-            high = factor
-    if best is None:
-        raise ValueError('無法在符合焊接率要求的情況下產生足夠的圖面變化')
-    current[blue] = best
-    result = generated.copy()
-    result[selected] = current.astype(np.uint8)
-    return result
-
-def enforce_simulation_weld(original, generated, coverage, rng=None):
-    rng = rng if rng is not None else np.random.default_rng()
-    selected = coverage > 0
-    total = int(selected.sum())
-    weighted_total = int(coverage.sum())
-    if not total or not weighted_total:
-        raise ValueError('焊接區域沒有像素')
-    candidates = np.flatnonzero(selected & ~blue_pixel_mask(generated))
-    rng.shuffle(candidates)
-    height, width = coverage.shape
-    noise = rng.integers(0, 256, (max(2, min(16, height // 32)),
-                                  max(2, min(16, width // 32))), dtype=np.uint8)
-    field = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
-    candidates = candidates[np.argsort(field.ravel()[candidates], kind='stable')]
-    # Keep non-blue pixels below 14.9% both in the union and with overlap counted twice.
-    union_limit = 149 * total // 1000
-    weighted_limit = 149 * weighted_total // 1000
-    counts = np.cumsum(coverage.ravel()[candidates], dtype=np.int64)
-    keep = min(union_limit, int(np.searchsorted(counts, weighted_limit, side='right')))
-    replace = candidates[keep:]
-    output = generated.copy()
-    if replace.size:
-        palette = original[selected & blue_pixel_mask(original)]
-        if not len(palette):
-            palette = generated[selected & blue_pixel_mask(generated)]
-        source = original.reshape(-1, 3)[replace].astype(np.int16)
-        converted = source.copy()
-        converted[:, 2] = np.clip(np.maximum.reduce((
-            source[:, 2], np.minimum(source[:, 0], source[:, 1]) + 51,
-            np.full(len(replace), 110, dtype=np.int16))), 110, 255)
-        converted[:, :2] = np.minimum(converted[:, :2], converted[:, 2, None] - 51)
-        already_blue = blue_pixel_mask(source)
-        converted[already_blue] = source[already_blue]
-        if len(palette):
-            sampled = palette[rng.integers(0, len(palette), size=len(replace))].astype(np.int16)
-            use_sample = (np.abs(sampled - source).sum(axis=1) <
-                          np.abs(converted - source).sum(axis=1))
-            converted[use_sample] = sampled[use_sample]
-        output.reshape(-1, 3)[replace] = converted.astype(np.uint8)
-    output = adjust_weld_similarity(original, output, selected)
-    blue = blue_pixel_mask(output)
-    warm = red_pixels(output) | orange_pixels(output)
-    if ((np.count_nonzero(warm & selected) * 100 >= 15 * total) or
-            (int(coverage[~blue].sum()) * 100 >= 15 * weighted_total)):
-        raise ValueError('無法產生符合焊接率及紅橘面積要求的模擬圖')
-    return output
-
 @app.route('/simulate', methods=['POST'])
 def simulate():
     data = request.get_json(silent=True) or {}
@@ -1308,14 +1214,11 @@ def simulate():
             sample_id = (supplied_sample_id if supplied_sample_id is not None
                          else validate_sample_id(image.info.get('sample_id', '')))
             original = np.array(image.convert('RGB'))
-        coverage = np.zeros(original.shape[:2], dtype=np.uint8)
+        selected_pixels = np.zeros(original.shape[:2], dtype=bool)
         for region in regions:
             (x1, y1, x2, y2), selected = region_mask(region)
-            coverage[y1:y2, x1:x2] += selected
-        selected_pixels = coverage > 0
+            selected_pixels[y1:y2, x1:x2] |= selected
         generated, weld_similarity = generate_weld(original, selected_pixels)
-        generated = enforce_simulation_weld(original, generated, coverage)
-        weld_similarity = rgb_similarity(original[selected_pixels], generated[selected_pixels])
         background, background_similarity = generate_background(original, ~selected_pixels)
         generated[~selected_pixels] = background[~selected_pixels]
         similarity = rgb_similarity(original, generated)
