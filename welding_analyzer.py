@@ -125,6 +125,19 @@ def index():
             }
             .simulation-view .canvas-tools { margin: 0; flex-wrap: wrap; }
             .simulation-view .canvas-viewport { height: 100%; }
+            .simulation-analysis-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+            .simulation-analysis-controls[hidden] { display: none; }
+            .simulation-analysis-controls details { position: relative; }
+            .simulation-analysis-controls summary {
+                padding: 8px 16px; background: #667eea; color: white; border-radius: 5px;
+                cursor: pointer; font-weight: bold; list-style: none;
+            }
+            .simulation-analysis-controls summary::-webkit-details-marker { display: none; }
+            #actualAnalysis {
+                position: absolute; z-index: 1; right: 0; top: 100%; width: min(400px, 85vw);
+                max-height: 60vh; overflow: auto; padding: 12px; background: white;
+                box-shadow: 0 2px 10px rgba(0,0,0,0.3); white-space: pre-wrap; overflow-wrap: anywhere;
+            }
             canvas {
                 display: block;
                 border: 1px solid #ddd;
@@ -166,7 +179,6 @@ def index():
             .result-value { color: #666; margin-top: 3px; font-size: 12px; }
             .result-item input, .result-item textarea, .result-item select { width: 100%; margin-top: 4px; padding: 5px; }
             .result-item textarea { min-height: 55px; resize: vertical; }
-            #actualAnalysis { white-space: pre-wrap; overflow-wrap: anywhere; }
             .pass { color: #2e7d32; }
             .fail { color: #c62828; }
         </style>
@@ -175,6 +187,11 @@ def index():
         <div class="container">
             <div class="simulation-toolbar" id="simulationToolbar">
                 <strong id="similarityDisplay">模擬圖面載入中...</strong>
+                <strong>模擬展示（非實際判定）</strong>
+                <div class="simulation-analysis-controls" id="simulationAnalysisControls" hidden>
+                    <details><summary>查看實際分析及人工修改</summary><pre id="actualAnalysis"></pre></details>
+                    <button id="editAnalysisBtn">編輯或存檔分析結果</button>
+                </div>
             </div>
             <div class="upload-section">
                 <label>Sample ID:</label>
@@ -577,6 +594,10 @@ def index():
                 const analyzedFile = filepath;
                 
                 document.getElementById('results').innerHTML = '分析中...';
+                if (simulationFile) {
+                    document.getElementById('simulationAnalysisControls').hidden = true;
+                    document.querySelector('#simulationAnalysisControls details').open = false;
+                }
                 
                 fetch('/analyze', {
                     method: 'POST',
@@ -620,6 +641,7 @@ def index():
                     renderSimulationSummary(message);
                     return;
                 }
+                if (simulationFile) document.getElementById('editAnalysisBtn').disabled = true;
                 const results = document.getElementById('results');
                 results.innerHTML = `
                     <p id="analysisMessage"></p>
@@ -686,15 +708,9 @@ def index():
             function renderSimulationSummary(message) {
                 const results = document.getElementById('results');
                 results.innerHTML = `
-                    <p id="analysisMessage"></p>
-                    <p><strong>模擬展示，非實際分析判定</strong></p>
                     <div class="result-item" id="summaryRule1"><div class="result-label"></div><div class="result-value"></div></div>
                     <div class="result-item" id="summaryRule2"><div class="result-label"></div><div class="result-value"></div></div>
-                    <div class="result-item" id="summaryRule3"><div class="result-label"></div><div class="result-value"></div></div>
-                    <details><summary>查看實際分析及人工修改</summary><pre id="actualAnalysis"></pre></details>
-                    <button id="editAnalysisBtn">編輯或存檔分析結果</button>
-                    `;
-                document.getElementById('analysisMessage').textContent = message;
+                    <div class="result-item" id="summaryRule3"><div class="result-label"></div><div class="result-value"></div></div>`;
                 const edited = currentAnalysis.edited;
                 const original = currentAnalysis.original;
                 const thresholds = simulationThresholds || currentAnalysis.thresholds;
@@ -714,8 +730,11 @@ def index():
                 ].map((value, i) => ruleLabels(thresholds)[i] + '\\n' + value.trim()).join('\\n\\n');
                 document.getElementById('actualAnalysis').textContent =
                     '實際分析結果：\\n' + formatResults(original) +
-                    '\\n\\n人工修改資料（不代表自動判定）：\\n' + formatResults(edited);
-                document.getElementById('editAnalysisBtn').onclick = () => renderAnalysis(message, true);
+                    '\\n\\n人工修改資料（編輯中尚未存檔的內容不會顯示）：\\n' + formatResults(edited);
+                const editButton = document.getElementById('editAnalysisBtn');
+                editButton.disabled = false;
+                editButton.onclick = () => renderAnalysis('編輯分析結果', true);
+                document.getElementById('simulationAnalysisControls').hidden = false;
             }
 
             function loadSavedAnalysis(message) {
