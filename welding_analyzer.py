@@ -21,6 +21,12 @@ os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 os.makedirs(app.config['REFERENCE_FOLDER'], exist_ok=True)
 
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'bmp', 'tiff', 'tif'}
+DEFAULT_THRESHOLDS = {
+    'brazing_rate_min': 85.0,
+    'defect_width_max': 20.0,
+    'defect_size_min': 0.4,
+    'edge_distance_min': 1.0,
+}
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
@@ -200,6 +206,7 @@ def index():
             let displayScale = 1;
             let currentAnalysis = null;
             let analysisDirty = false;
+            let simulationThresholds = null;
             const viewport = document.getElementById('viewport');
             const params = new URLSearchParams(window.location.search);
             const simulationFile = params.get('simulation');
@@ -218,6 +225,7 @@ def index():
                         return d;
                     }))
                     .then(d => {
+                        simulationThresholds = d.thresholds;
                         const image = new Image();
                         image.onload = () => {
                             filepath = d.filepath;
@@ -226,7 +234,9 @@ def index():
                             setupCanvas(regions.length === 2 ? regions : d.regions);
                             document.getElementById('analyzeBtn').disabled = false;
                             document.getElementById('sampleIdDisplay').textContent =
-                                '模擬圖面｜RGB 近似度: ' + d.similarity.toFixed(2) + '%';
+                                d.weld_similarity === null ? '舊版模擬圖面｜全圖 RGB 近似度: ' + d.similarity.toFixed(2) + '%' :
+                                '模擬圖面｜焊接區: ' + d.weld_similarity.toFixed(2) +
+                                '%｜非焊接區: ' + (d.background_similarity === null ? '無' : d.background_similarity.toFixed(2) + '%');
                             loadSavedAnalysis('模擬圖面已載入，可獨立縮放、調整區域及分析');
                         };
                         image.onerror = () => {
@@ -360,6 +370,7 @@ def index():
                             `Rule 1: ${a.edited.normal_percentage}% ${a.edited.condition_1 ? 'PASS' : 'FAIL'}\\n` +
                             `Rule 2: ${a.edited.condition_2 ? 'PASS' : 'FAIL'} ${a.edited.condition_2_details}\\n` +
                             `Rule 3: ${a.edited.condition_3 ? 'PASS' : 'FAIL'} ${a.edited.condition_3_details}\\n\\n` +
+                            '模擬判定門檻：' + JSON.stringify(a.thresholds || '尚未設定') + '\\n\\n' +
                             '原始分析結果：\\n' + JSON.stringify(a.original, null, 2));
                     })
                     .catch(e => alert(e.message));
@@ -562,7 +573,9 @@ def index():
                         resultsDiv.textContent = '分析錯誤: ' + d.error;
                         return;
                     }
-                    currentAnalysis = {original: d, edited: {...d}, regions: analyzedRegions};
+                    const thresholds = simulationThresholds || (currentAnalysis && currentAnalysis.thresholds) || {brazing_rate_min: 85, defect_width_max: 20,
+                        defect_size_min: 0.4, edge_distance_min: 1};
+                    currentAnalysis = {original: d, edited: {...d}, regions: analyzedRegions, thresholds};
                     analysisDirty = true;
                     renderAnalysis('分析完成，請確認或編輯後按「存檔」');
                 })
@@ -576,14 +589,22 @@ def index():
                 results.innerHTML = `
                     <p id="analysisMessage"></p>
                     <div class="result-item">
-                        <div class="result-label">Rule 1: 焊接率 &gt; 85%</div>
+                        <div class="result-label">Rule 1: 焊接率</div>
                         <label>焊接率 (%) <input id="resultPercentage" type="number" min="0" max="100" step="any"></label>
                         <label>判定 <select id="resultCondition1"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
                     </div>
                     <div class="result-item">
-                        <div class="result-label">Rule 2: 缺陷寬度 &lt; 焊接寬度的 20%</div>
+                        <div class="result-label">Rule 2: 缺陷寬度</div>
                         <label>數值與說明 <textarea id="resultDetails2" maxlength="2000"></textarea></label>
                         <label>判定 <select id="resultCondition2"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
+                    </div>
+                    <div class="result-item">
+                        <div class="result-label">模擬判定門檻</div>
+                        <p id="thresholdHelp"></p>
+                        <label>焊接率下限 (%) <input id="thresholdRate" type="number" min="0" max="100" step="any"></label>
+                        <label>缺陷寬度上限 (%) <input id="thresholdWidth" type="number" min="0" max="100" step="any"></label>
+                        <label>缺陷尺寸門檻 (mm) <input id="thresholdSize" type="number" min="0" step="any"></label>
+                        <label>距邊下限 (mm) <input id="thresholdDistance" type="number" min="0" step="any"></label>
                     </div>
                     <div class="result-item">
                         <div class="result-label">Rule 3: 缺陷尺寸及距外邊界距離</div>
@@ -595,6 +616,17 @@ def index():
                     <details><summary>查看原始分析結果</summary><pre id="originalAnalysis"></pre></details>`;
                 document.getElementById('analysisMessage').textContent = message;
                 const edited = currentAnalysis.edited;
+                document.getElementById('thresholdHelp').textContent = simulationFile ?
+                    '此門檻為產生模擬圖時的參考圖面快照，不可修改。' :
+                    '存檔並建立參考圖面後，供模擬圖分析使用。舊資料需重新存檔。';
+                const thresholds = currentAnalysis.thresholds || {brazing_rate_min: 85, defect_width_max: 20,
+                    defect_size_min: 0.4, edge_distance_min: 1};
+                for (const [id, key] of Object.entries({thresholdRate: 'brazing_rate_min',
+                    thresholdWidth: 'defect_width_max', thresholdSize: 'defect_size_min',
+                    thresholdDistance: 'edge_distance_min'})) {
+                    document.getElementById(id).value = thresholds[key];
+                    if (simulationFile) document.getElementById(id).disabled = true;
+                }
                 document.getElementById('resultPercentage').value = edited.normal_percentage;
                 document.getElementById('resultDetails2').value = edited.condition_2_details;
                 document.getElementById('resultDetails3').value = edited.condition_3_details;
@@ -651,9 +683,18 @@ def index():
                     condition_2_details: document.getElementById('resultDetails2').value,
                     condition_3_details: document.getElementById('resultDetails3').value
                 };
-                const record = {...currentAnalysis, edited};
+                const thresholds = {};
+                for (const [id, key] of Object.entries({thresholdRate: 'brazing_rate_min',
+                    thresholdWidth: 'defect_width_max', thresholdSize: 'defect_size_min',
+                    thresholdDistance: 'edge_distance_min'})) {
+                    const input = document.getElementById(id);
+                    if (!input.value || !input.checkValidity()) { alert('請輸入有效的模擬判定門檻'); return; }
+                    thresholds[key] = Number(input.value);
+                }
+                const record = {...currentAnalysis, edited, thresholds};
                 const savedFile = filepath;
                 const fields = document.querySelectorAll('#results input, #results textarea, #results select, #saveAnalysisBtn');
+                const disabledStates = Array.from(fields, element => element.disabled);
                 fields.forEach(element => { element.disabled = true; });
                 fetch('/analysis-data', {
                     method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -670,7 +711,7 @@ def index():
                     renderAnalysis('分析資料已存檔；人工判定不會自動重新計算');
                 })
                 .catch(e => {
-                    fields.forEach(element => { element.disabled = false; });
+                    fields.forEach((element, index) => { element.disabled = disabledStates[index]; });
                     alert(e.message);
                 });
             }
@@ -748,6 +789,19 @@ def read_analysis(source):
     with open(path, encoding='utf-8') as file:
         return json.load(file)
 
+def validate_thresholds(values):
+    if not isinstance(values, dict):
+        raise ValueError("參考圖面尚未保存判定門檻，請重新分析、存檔並建立參考圖面")
+    result = {}
+    for key in DEFAULT_THRESHOLDS:
+        value = values.get(key)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0
+                or (key in ('brazing_rate_min', 'defect_width_max') and value > 100)):
+            raise ValueError("判定門檻無效")
+        result[key] = value
+    return result
+
 def validate_analysis(data, size):
     if not isinstance(data, dict):
         raise ValueError("分析資料格式無效")
@@ -771,6 +825,8 @@ def validate_analysis(data, size):
             cleaned[key] = values[key]
         results[field] = cleaned
     results['regions'] = validate_regions(data.get('regions'), *size)
+    if 'thresholds' in data:
+        results['thresholds'] = validate_thresholds(data['thresholds'])
     return results
 
 @app.route('/analysis-data', methods=['GET', 'POST'])
@@ -783,6 +839,10 @@ def analysis_data():
             return jsonify({'analysis': read_analysis(source)})
         with Image.open(source) as image:
             analysis = validate_analysis(data.get('analysis'), image.size)
+            if os.path.basename(source).startswith('simulated-'):
+                actual_thresholds = validate_thresholds(json.loads(image.info['thresholds']) if 'thresholds' in image.info else None)
+                if analysis.get('thresholds') != actual_thresholds:
+                    raise ValueError('模擬圖面的判定門檻不可修改')
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=app.config['UPLOAD_FOLDER'],
@@ -948,7 +1008,33 @@ def rgb_similarity(original, generated):
     difference = np.abs(original.astype(np.int16) - generated.astype(np.int16)).mean()
     return float(100 * (1 - difference / 255))
 
-def generate_similar_image(original, selected):
+def generate_background(original, mask):
+    if not mask.any():
+        return original.copy(), None
+    rng = np.random.default_rng()
+    height, width = original.shape[:2]
+    noise = rng.integers(0, 256, (max(2, height // 24), max(2, width // 24), 3), dtype=np.uint8)
+    smooth = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
+    source = original[mask].astype(np.int16)
+    amplitude = 96 + smooth[mask].astype(float) * (31 / 255)
+    direction = np.where(source <= 127, 1, -1)
+    target = rng.uniform(0.11, 0.25)
+    low, high = 0.0, 1.0
+    for _ in range(24):
+        factor = (low + high) / 2
+        delta = np.rint(amplitude * factor).astype(np.int16)
+        if delta.mean() / 255 < target:
+            low = factor
+        else:
+            high = factor
+    generated = original.copy()
+    generated[mask] = (source + delta * direction).astype(np.uint8)
+    similarity = rgb_similarity(original[mask], generated[mask])
+    if not 70 <= similarity <= 90:
+        raise ValueError('無法產生符合 70～90% RGB 近似度的非焊接區')
+    return generated, similarity
+
+def generate_weld(original, selected):
     rng = np.random.default_rng()
     height, width = original.shape[:2]
     noise = rng.integers(0, 256, (max(2, height // 24), max(2, width // 24), 3), dtype=np.uint8)
@@ -956,24 +1042,20 @@ def generate_similar_image(original, selected):
     source = original[selected].astype(np.int16)
     amplitude = 32 + smooth[selected].astype(float) / 255 * 32
     direction = np.where(source <= 127, 1, -1)
-    maximum_difference = float(amplitude.sum() / original.size / 255)
-    upper = min(0.099, maximum_difference * 0.95)
-    if upper <= 0.0101:
-        raise ValueError("焊接區域太小，無法在保留區域外原圖及小幅色差下達到 90～99% 近似度，請擴大選取區域")
-    target = rng.uniform(0.0101, upper)
+    target = rng.uniform(0.011, 0.099)
     low, high = 0.0, 1.0
-    generated = original.copy()
     for _ in range(24):
         factor = (low + high) / 2
         delta = np.rint(amplitude * factor).astype(np.int16)
-        if delta.sum() / original.size / 255 < target:
+        if delta.mean() / 255 < target:
             low = factor
         else:
             high = factor
+    generated = original.copy()
     generated[selected] = (source + delta * direction).astype(np.uint8)
-    similarity = rgb_similarity(original, generated)
+    similarity = rgb_similarity(original[selected], generated[selected])
     if not 90 <= similarity <= 99:
-        raise ValueError("無法產生符合 90～99% RGB 近似度的圖面，請調整選取區域")
+        raise ValueError('無法產生符合 90～99% RGB 近似度的焊接區')
     return generated, similarity
 
 @app.route('/simulate', methods=['POST'])
@@ -988,17 +1070,25 @@ def simulate():
     try:
         with Image.open(reference) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
+            saved_analysis = json.loads(image.info['analysis']) if 'analysis' in image.info else None
+            thresholds = validate_thresholds(saved_analysis.get('thresholds') if isinstance(saved_analysis, dict) else None)
             original = np.array(image.convert('RGB'))
         selected_pixels = np.zeros(original.shape[:2], dtype=bool)
         for region in regions:
             (x1, y1, x2, y2), selected = region_mask(region)
             selected_pixels[y1:y2, x1:x2] |= selected
-        generated, similarity = generate_similar_image(original, selected_pixels)
+        generated, weld_similarity = generate_weld(original, selected_pixels)
+        background, background_similarity = generate_background(original, ~selected_pixels)
+        generated[~selected_pixels] = background[~selected_pixels]
+        similarity = rgb_similarity(original, generated)
         filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
         metadata = PngImagePlugin.PngInfo()
         metadata.add_text('regions', json.dumps(regions))
         metadata.add_text('similarity', str(similarity))
+        metadata.add_text('weld_similarity', str(weld_similarity))
+        metadata.add_text('background_similarity', json.dumps(background_similarity))
+        metadata.add_text('thresholds', json.dumps(thresholds))
         Image.fromarray(generated).save(filepath, format='PNG', pnginfo=metadata)
         return jsonify({
             "filename": filename,
@@ -1006,7 +1096,10 @@ def simulate():
             "url": f"/uploads/{filename}",
             "preview_url": f"/preview/{filename}",
             "regions": regions,
-            "similarity": similarity
+            "similarity": similarity,
+            "weld_similarity": weld_similarity,
+            "background_similarity": background_similarity,
+            "thresholds": thresholds
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬參數無效: {e}"}), 400
@@ -1020,32 +1113,37 @@ def simulation_details(filename):
         with Image.open(filepath) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
             similarity = float(image.info['similarity'])
+            weld_similarity = float(image.info['weld_similarity']) if 'weld_similarity' in image.info else None
+            background_similarity = json.loads(image.info['background_similarity']) if 'background_similarity' in image.info else None
+            thresholds = validate_thresholds(json.loads(image.info['thresholds'])) if 'thresholds' in image.info else None
         return jsonify({
             "filepath": os.path.join(app.config['UPLOAD_FOLDER'], filename),
             "preview_url": f"/preview/{filename}",
             "regions": regions,
-            "similarity": similarity
+            "similarity": similarity,
+            "weld_similarity": weld_similarity,
+            "background_similarity": background_similarity,
+            "thresholds": thresholds
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬圖面載入失敗: {e}"}), 400
 
-def label_connected_components(mask):
-    labeled = np.zeros_like(mask, dtype=int)
-    label_num = 0
-    
+def connected_components(mask):
+    visited = np.zeros_like(mask, dtype=bool)
     for y in range(mask.shape[0]):
         for x in range(mask.shape[1]):
-            if mask[y, x] and labeled[y, x] == 0:
-                label_num += 1
+            if mask[y, x] and not visited[y, x]:
+                visited[y, x] = True
                 stack = [(y, x)]
+                coords = []
                 while stack:
                     cy, cx = stack.pop()
-                    if 0 <= cy < mask.shape[0] and 0 <= cx < mask.shape[1]:
-                        if mask[cy, cx] and labeled[cy, cx] == 0:
-                            labeled[cy, cx] = label_num
-                            stack.extend([(cy+1, cx), (cy-1, cx), (cy, cx+1), (cy, cx-1)])
-    
-    return labeled, label_num
+                    coords.append((cy, cx))
+                    for ny, nx in ((cy+1, cx), (cy-1, cx), (cy, cx+1), (cy, cx-1)):
+                        if 0 <= ny < mask.shape[0] and 0 <= nx < mask.shape[1] and mask[ny, nx] and not visited[ny, nx]:
+                            visited[ny, nx] = True
+                            stack.append((ny, nx))
+                yield coords
 
 @app.route('/analyze', methods=['POST'])
 def analyze():
@@ -1056,7 +1154,12 @@ def analyze():
         if not filepath or not os.path.exists(filepath):
             return jsonify({"error": f"文件不存在"}), 400
         
-        img = Image.open(filepath).convert('RGB')
+        source = analysis_source(filepath)
+        with Image.open(source) as image:
+            is_simulation = os.path.basename(source).startswith('simulated-')
+            thresholds = (validate_thresholds(json.loads(image.info['thresholds']) if 'thresholds' in image.info else None)
+                          if is_simulation else DEFAULT_THRESHOLDS.copy())
+            img = image.convert('RGB')
         img_array = np.array(img)
         height, width = img_array.shape[:2]
         
@@ -1090,15 +1193,11 @@ def analyze():
             total_pixels = np.sum(selected)
             
             anomaly_mask = selected & ~blue_mask
-            labeled, num_features = label_connected_components(anomaly_mask)
-            
             anomalies = []
-            for i in range(1, num_features + 1):
-                anomaly_region = (labeled == i)
-                anomaly_pixels = np.sum(anomaly_region)
-                
-                if anomaly_pixels > 5:
-                    coords = np.where(anomaly_region)
+            for component in connected_components(anomaly_mask):
+                anomaly_pixels = len(component)
+                if is_simulation or anomaly_pixels > 5:
+                    coords = np.array(component).T
                     min_y, max_y = coords[0].min(), coords[0].max()
                     min_x, max_x = coords[1].min(), coords[1].max()
                     
@@ -1107,7 +1206,7 @@ def analyze():
                     dist_to_edge = distance_to_boundary(
                         region, coords[1] + x1 + 0.5, coords[0] + y1 + 0.5)
                     
-                    if anomaly_width > 10 or anomaly_height > 10:
+                    if is_simulation or anomaly_width > 10 or anomaly_height > 10:
                         anomalies.append({
                             "pixels": int(anomaly_pixels),
                             "width": anomaly_width,
@@ -1132,15 +1231,16 @@ def analyze():
         total_blue = (result1["blue_pixels"] if result1 else 0) + (result2["blue_pixels"] if result2 else 0)
         total_pixels = (result1["total_pixels"] if result1 else 0) + (result2["total_pixels"] if result2 else 0)
         
-        normal_percentage = round((total_blue / total_pixels * 100), 2) if total_pixels > 0 else 0
+        measured_percentage = total_blue / total_pixels * 100 if total_pixels > 0 else 0
+        normal_percentage = round(measured_percentage, 2)
         
-        condition_1 = normal_percentage > 85
+        condition_1 = (measured_percentage if is_simulation else normal_percentage) > thresholds['brazing_rate_min']
         
         condition_2 = True
         condition_2_details = ""
         
         if result1:
-            threshold_width_1 = result1["roi_width"] * 0.2
+            threshold_width_1 = result1["roi_width"] * thresholds['defect_width_max'] / 100
             for anomaly in result1["anomalies"]:
                 if anomaly["width"] > threshold_width_1:
                     condition_2 = False
@@ -1148,7 +1248,7 @@ def analyze():
                     break
         
         if condition_2 and result2:
-            threshold_width_2 = result2["roi_width"] * 0.2
+            threshold_width_2 = result2["roi_width"] * thresholds['defect_width_max'] / 100
             for anomaly in result2["anomalies"]:
                 if anomaly["width"] > threshold_width_2:
                     condition_2 = False
@@ -1169,15 +1269,15 @@ def analyze():
             frame_width_mm = 2.5
             mm_per_px = frame_width_mm / roi_width_px if roi_width_px > 0 else 1
             
-            threshold_size_px = 0.4 / mm_per_px
-            min_dist_px = 1.0 / mm_per_px
+            threshold_size_px = thresholds['defect_size_min'] / mm_per_px
+            min_dist_px = thresholds['edge_distance_min'] / mm_per_px
             
             for anomaly in result["anomalies"]:
                 anomaly_size = max(anomaly["width"], anomaly["height"])
                 
                 if anomaly_size > threshold_size_px:
                     if anomaly["dist_to_edge"] < min_dist_px:
-                        return False, f"區{region_idx}有大異常({anomaly_size:.1f}px)距邊{anomaly['dist_to_edge']:.1f}px<1mm"
+                        return False, f"區{region_idx}有大異常({anomaly_size:.1f}px)距邊{anomaly['dist_to_edge']:.1f}px<{thresholds['edge_distance_min']}mm"
             
             return True, ""
         
@@ -1196,6 +1296,8 @@ def analyze():
             "condition_3_details": condition_3_details
         })
         
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return jsonify({"error": f"分析失敗: {e}"}), 400
     except Exception as e:
         traceback.print_exc()
         return jsonify({"error": str(e)}), 500

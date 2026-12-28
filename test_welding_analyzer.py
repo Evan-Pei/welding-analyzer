@@ -4,7 +4,7 @@ import tempfile
 import unittest
 
 import numpy as np
-from PIL import Image
+from PIL import Image, PngImagePlugin
 
 import welding_analyzer
 
@@ -36,6 +36,14 @@ class ImageWorkflowTests(unittest.TestCase):
             content_type='multipart/form-data'
         )
 
+    def save_thresholds(self, filepath, regions, thresholds=None):
+        original = self.client.post('/analyze', json={'filepath': filepath, 'regions': regions}).get_json()
+        return self.client.post('/analysis-data', json={
+            'filepath': filepath,
+            'analysis': {'original': original, 'edited': original, 'regions': regions,
+                         'thresholds': thresholds or welding_analyzer.DEFAULT_THRESHOLDS}
+        })
+
     def test_home_includes_tiff_and_layer_controls(self):
         response = self.client.get('/')
         html = response.get_data(as_text=True)
@@ -56,12 +64,13 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertEqual(image.size, (40, 40))
         self.assertEqual(self.upload_tiff('reference.tiff').status_code, 200)
 
-    def test_reference_and_simulation_are_layer_specific_and_preserve_outside_regions(self):
+    def test_reference_and_simulation_are_layer_specific(self):
         uploaded = self.upload_tiff().get_json()
         regions = [
             {'x': 5, 'y': 5, 'w': 10, 'h': 10},
             {'x': 20, 'y': 20, 'w': 10, 'h': 10}
         ]
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
         created = self.client.post('/reference', json={
             'filepath': uploaded['filepath'],
             'layer': 'SP',
@@ -81,8 +90,10 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(details.get_json()['regions'], regions)
         self.assertEqual(details.get_json()['filepath'], simulated.get_json()['filepath'])
         self.assertEqual(details.get_json()['similarity'], simulated.get_json()['similarity'])
-        self.assertGreaterEqual(details.get_json()['similarity'], 90)
-        self.assertLessEqual(details.get_json()['similarity'], 99)
+        self.assertGreaterEqual(details.get_json()['weld_similarity'], 90)
+        self.assertLessEqual(details.get_json()['weld_similarity'], 99)
+        self.assertGreaterEqual(details.get_json()['background_similarity'], 70)
+        self.assertLessEqual(details.get_json()['background_similarity'], 90)
         with Image.open(uploaded['filepath']) as source:
             self.assertTrue(np.all(np.asarray(source) == 100))
         with Image.open(welding_analyzer.reference_path('SP')) as source:
@@ -95,9 +106,7 @@ class ImageWorkflowTests(unittest.TestCase):
             generated = np.asarray(image)
         self.assertTrue(np.any(generated[5:15, 5:15] != 100))
         self.assertTrue(np.any(generated[20:30, 20:30] != 100))
-        self.assertTrue(np.all(generated[:5, :] == 100))
-        self.assertTrue(np.all(generated[:, :5] == 100))
-        self.assertTrue(np.all(generated[15:20, :] == 100))
+        self.assertTrue(np.any(generated[:5, :] != 100))
 
     def test_reference_requires_valid_regions(self):
         uploaded = self.upload_tiff().get_json()
@@ -135,12 +144,13 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()['normal_percentage'], 100.0)
 
-    def test_polygon_reference_simulation_preserves_unselected_pixels(self):
+    def test_polygon_reference_simulation_measures_both_regions(self):
         uploaded = self.upload_tiff().get_json()
         regions = [
             {'points': [{'x': 2, 'y': 2}, {'x': 18, 'y': 2}, {'x': 2, 'y': 18}]},
             {'points': [{'x': 22, 'y': 22}, {'x': 38, 'y': 22}, {'x': 22, 'y': 38}]}
         ]
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
         created = self.client.post('/reference', json={
             'filepath': uploaded['filepath'], 'layer': 'T1', 'regions': regions
         })
@@ -155,8 +165,14 @@ class ImageWorkflowTests(unittest.TestCase):
         for region in regions:
             (x1, y1, x2, y2), mask = welding_analyzer.region_mask(region)
             selected[y1:y2, x1:x2] |= mask
-        self.assertTrue(np.all(generated[~selected] == 100))
-        self.assertTrue(np.any(generated[selected] != 100))
+        original = np.full((40, 40, 3), 100, dtype=np.uint8)
+        for mask, key, low, high in [
+                (selected, 'weld_similarity', 90, 99),
+                (~selected, 'background_similarity', 70, 90)]:
+            similarity = welding_analyzer.rgb_similarity(original[mask], generated[mask])
+            self.assertAlmostEqual(similarity, simulated.get_json()[key])
+            self.assertGreaterEqual(similarity, low)
+            self.assertLessEqual(similarity, high)
 
     def test_polygon_rejects_invalid_vertices(self):
         uploaded = self.upload_tiff().get_json()
@@ -183,9 +199,9 @@ class ImageWorkflowTests(unittest.TestCase):
         selected = np.zeros((60, 120), dtype=bool)
         selected[10:50, :] = True
         for _ in range(10):
-            generated, similarity = welding_analyzer.generate_similar_image(original, selected)
+            generated, similarity = welding_analyzer.generate_weld(original, selected)
             measured = 100 * (1 - np.abs(
-                original.astype(float) - generated.astype(float)).mean() / 255)
+                original[selected].astype(float) - generated[selected].astype(float)).mean() / 255)
             self.assertAlmostEqual(similarity, measured)
             self.assertGreaterEqual(measured, 90)
             self.assertLessEqual(measured, 99)
@@ -194,12 +210,11 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertTrue(np.all(generated[20, :20, 0] > generated[20, :20, 2]))
             self.assertTrue(np.all(generated[20, 20:40, 1] > generated[20, 20:40, 2]))
 
-    def test_similarity_rejects_insufficient_selected_area(self):
-        original = np.zeros((100, 100, 3), dtype=np.uint8)
-        selected = np.zeros((100, 100), dtype=bool)
-        selected[0, 0] = True
-        with self.assertRaisesRegex(ValueError, '焊接區域太小'):
-            welding_analyzer.generate_similar_image(original, selected)
+    def test_background_with_no_unselected_pixels(self):
+        original = np.zeros((10, 10, 3), dtype=np.uint8)
+        generated, similarity = welding_analyzer.generate_background(original, np.zeros((10, 10), dtype=bool))
+        self.assertIsNone(similarity)
+        self.assertTrue(np.array_equal(original, generated))
 
     def test_analysis_save_reload_and_reference_snapshot(self):
         uploaded = self.upload_tiff().get_json()
@@ -257,6 +272,51 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         loaded = self.client.get('/analysis-data', query_string={'filepath': uploaded['filepath']})
         self.assertIsNone(loaded.get_json()['analysis'])
+
+    def test_simulation_uses_saved_threshold_snapshot_for_each_rule(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 0, 'y': 0, 'w': 20, 'h': 20},
+                   {'x': 20, 'y': 20, 'w': 20, 'h': 20}]
+        strict = {'brazing_rate_min': 99, 'defect_width_max': 10,
+                  'defect_size_min': 0.4, 'edge_distance_min': 0.5}
+        loose = {'brazing_rate_min': 90, 'defect_width_max': 30,
+                 'defect_size_min': 1.0, 'edge_distance_min': 0.1}
+        paths = []
+        for thresholds in (strict, loose):
+            self.assertEqual(self.save_thresholds(uploaded['filepath'], regions, thresholds).status_code, 200)
+            self.assertEqual(self.client.post('/reference', json={
+                'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+            }).status_code, 200)
+            response = self.client.post('/simulate', json={'layer': 'SP'})
+            self.assertEqual(response.status_code, 200)
+            data = response.get_json()
+            self.assertEqual(data['thresholds'], thresholds)
+            paths.append(data['filepath'])
+            with Image.open(data['filepath']) as image:
+                metadata = PngImagePlugin.PngInfo()
+                for key, value in image.info.items():
+                    metadata.add_text(key, value)
+            array = np.zeros((40, 40, 3), dtype=np.uint8)
+            array[:] = (0, 0, 200)
+            array[2:6, 2:6] = (100, 100, 100)
+            Image.fromarray(array).save(data['filepath'], pnginfo=metadata)
+        for path, expected in zip(paths, (False, True)):
+            result = self.client.post('/analyze', json={'filepath': path, 'regions': regions})
+            self.assertEqual(result.status_code, 200)
+            for key in ('condition_1', 'condition_2', 'condition_3'):
+                self.assertEqual(result.get_json()[key], expected, key)
+        self.assertEqual(self.client.get('/simulation/' + os.path.basename(paths[0])).get_json()['thresholds'], strict)
+
+    def test_old_reference_without_thresholds_requires_upgrade(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 0, 'y': 0, 'w': 20, 'h': 20},
+                   {'x': 20, 'y': 20, 'w': 20, 'h': 20}]
+        self.assertEqual(self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+        }).status_code, 200)
+        result = self.client.post('/simulate', json={'layer': 'SP'})
+        self.assertEqual(result.status_code, 400)
+        self.assertIn('尚未保存判定門檻', result.get_json()['error'])
 
 
 if __name__ == '__main__':
