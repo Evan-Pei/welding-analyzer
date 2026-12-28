@@ -206,9 +206,28 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertGreaterEqual(measured, 90)
             self.assertLessEqual(measured, 99)
             self.assertTrue(np.array_equal(original[~selected], generated[~selected]))
-            self.assertLessEqual(np.abs(original.astype(int) - generated.astype(int)).max(), 64)
-            self.assertTrue(np.all(generated[20, :20, 0] > generated[20, :20, 2]))
-            self.assertTrue(np.all(generated[20, 20:40, 1] > generated[20, 20:40, 2]))
+
+    def test_simulation_randomizes_shapes_in_both_regions(self):
+        original = np.empty((120, 160, 3), dtype=np.uint8)
+        original[:] = (180, 25, 25)
+        original[:, 40:80] = (15, 20, 220)
+        original[35:85, 100:145] = (25, 210, 25)
+        selected = np.zeros(original.shape[:2], dtype=bool)
+        selected[10:110, 5:75] = True
+        for mask, is_weld, bounds in ((selected, True, (90, 99)), (~selected, False, (70, 90))):
+            output, similarity = welding_analyzer.generate_region(
+                original, mask, is_weld, np.random.default_rng(42))
+            second, _ = welding_analyzer.generate_region(
+                original, mask, is_weld, np.random.default_rng(43))
+            difference = np.abs(output.astype(int) - original.astype(int))
+            self.assertGreater(np.count_nonzero((difference.max(axis=2) > 64) & mask), 100)
+            changed_shape = (np.argmax(original, axis=2) != np.argmax(output, axis=2)) & mask
+            self.assertGreater(np.count_nonzero(changed_shape), 100)
+            self.assertFalse(np.array_equal(output[mask], second[mask]))
+            self.assertTrue(np.array_equal(output[~mask], original[~mask]))
+            self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(original[mask], output[mask]))
+            self.assertGreaterEqual(similarity, bounds[0])
+            self.assertLessEqual(similarity, bounds[1])
 
     def test_background_with_no_unselected_pixels(self):
         original = np.zeros((10, 10, 3), dtype=np.uint8)

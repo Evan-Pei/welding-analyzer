@@ -1008,55 +1008,68 @@ def rgb_similarity(original, generated):
     difference = np.abs(original.astype(np.int16) - generated.astype(np.int16)).mean()
     return float(100 * (1 - difference / 255))
 
-def generate_background(original, mask):
+def generate_region(original, mask, is_weld, rng=None):
     if not mask.any():
         return original.copy(), None
-    rng = np.random.default_rng()
+    rng = rng if rng is not None else np.random.default_rng()
     height, width = original.shape[:2]
-    noise = rng.integers(0, 256, (max(2, height // 24), max(2, width // 24), 3), dtype=np.uint8)
-    smooth = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
-    source = original[mask].astype(np.int16)
-    amplitude = 96 + smooth[mask].astype(float) * (31 / 255)
+    grid_height, grid_width = max(2, min(16, height // 32)), max(2, min(16, width // 32))
+    noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
+    field = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
+    ys, xs = np.nonzero(mask)
+    max_shift = max(2, min(40, round(max(height, width) * 0.08)))
+    dx = np.rint((field[ys, xs, 0].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
+    dy = np.rint((field[ys, xs, 1].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
+    source_x = np.clip(xs + dx, 0, width - 1)
+    source_y = np.clip(ys + dy, 0, height - 1)
+    valid = mask[source_y, source_x]
+    source_x = np.where(valid, source_x, xs)
+    source_y = np.where(valid, source_y, ys)
+    source = original[ys, xs].astype(np.int16)
+    warped = original[source_y, source_x].astype(np.int16)
+    warp_difference = warped - source
+    target = rng.uniform(0.05, 0.09) if is_weld else rng.uniform(0.16, 0.25)
+    budget = target * 255 * source.size
+    score = field[ys, xs, 2]
+    eligible = np.any(warp_difference != 0, axis=1)
+    lo, hi = -1, 255
+    while hi - lo > 1:
+        threshold = (lo + hi) // 2
+        chosen = eligible & (score > threshold)
+        if (chosen.sum() <= len(source) * 0.35 and
+                np.abs(warp_difference[chosen]).sum() <= budget * 0.45):
+            hi = threshold
+        else:
+            lo = threshold
+    chosen = eligible & (score > hi)
+    difference = np.zeros_like(source)
+    difference[chosen] = warp_difference[chosen]
+    minimum = (40 if is_weld else 110) + score[:, None].astype(np.int16) // 16
     direction = np.where(source <= 127, 1, -1)
-    target = rng.uniform(0.11, 0.25)
+    texture = minimum[~chosen] * direction[~chosen]
+    warp_cost = np.abs(difference[chosen]).sum()
     low, high = 0.0, 1.0
     for _ in range(24):
         factor = (low + high) / 2
-        delta = np.rint(amplitude * factor).astype(np.int16)
-        if delta.mean() / 255 < target:
+        delta = np.rint(texture * factor).astype(np.int16)
+        if warp_cost + np.abs(delta).sum() < budget:
             low = factor
         else:
             high = factor
+    difference[~chosen] = delta
     generated = original.copy()
-    generated[mask] = (source + delta * direction).astype(np.uint8)
+    generated[ys, xs] = np.clip(source + difference, 0, 255).astype(np.uint8)
     similarity = rgb_similarity(original[mask], generated[mask])
-    if not 70 <= similarity <= 90:
-        raise ValueError('無法產生符合 70～90% RGB 近似度的非焊接區')
+    lower, upper = (90, 99) if is_weld else (70, 90)
+    if not lower <= similarity <= upper:
+        raise ValueError(f'無法產生符合 {lower}～{upper}% RGB 近似度的區域')
     return generated, similarity
 
 def generate_weld(original, selected):
-    rng = np.random.default_rng()
-    height, width = original.shape[:2]
-    noise = rng.integers(0, 256, (max(2, height // 24), max(2, width // 24), 3), dtype=np.uint8)
-    smooth = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
-    source = original[selected].astype(np.int16)
-    amplitude = 32 + smooth[selected].astype(float) / 255 * 32
-    direction = np.where(source <= 127, 1, -1)
-    target = rng.uniform(0.011, 0.099)
-    low, high = 0.0, 1.0
-    for _ in range(24):
-        factor = (low + high) / 2
-        delta = np.rint(amplitude * factor).astype(np.int16)
-        if delta.mean() / 255 < target:
-            low = factor
-        else:
-            high = factor
-    generated = original.copy()
-    generated[selected] = (source + delta * direction).astype(np.uint8)
-    similarity = rgb_similarity(original[selected], generated[selected])
-    if not 90 <= similarity <= 99:
-        raise ValueError('無法產生符合 90～99% RGB 近似度的焊接區')
-    return generated, similarity
+    return generate_region(original, selected, True)
+
+def generate_background(original, mask):
+    return generate_region(original, mask, False)
 
 @app.route('/simulate', methods=['POST'])
 def simulate():
