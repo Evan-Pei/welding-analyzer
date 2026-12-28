@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-from flask import Flask, request, jsonify, send_from_directory
-from PIL import Image
-import numpy as np
+import io
+import json
+import math
 import os
-from werkzeug.utils import secure_filename
 import traceback
+import uuid
+
+import numpy as np
+from flask import Flask, request, jsonify, send_file, send_from_directory
+from PIL import Image, ImageFilter, PngImagePlugin
+from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
 app.config['UPLOAD_FOLDER'] = 'uploads'
+app.config['REFERENCE_FOLDER'] = 'references'
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+os.makedirs(app.config['REFERENCE_FOLDER'], exist_ok=True)
 
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'bmp', 'tiff', 'tif'}
 
@@ -51,6 +58,7 @@ def index():
             }
             #fileInput { flex: 1; }
             #sampleId { padding: 5px 10px; border: 1px solid #ddd; border-radius: 5px; }
+            select { padding: 6px 10px; border: 1px solid #ddd; border-radius: 5px; }
             button {
                 padding: 8px 16px;
                 background: #667eea;
@@ -150,8 +158,15 @@ def index():
             <div class="upload-section">
                 <label>Sample ID:</label>
                 <input type="text" id="sampleId" placeholder="輸入 Sample ID">
-                <input type="file" id="fileInput" accept="image/*">
+                <label for="layerSelect">選擇層別:</label>
+                <select id="layerSelect">
+                    <option value="SP">SP</option>
+                    <option value="T1">T1</option>
+                </select>
+                <input type="file" id="fileInput" accept="image/png,image/jpeg,image/bmp,image/tiff,.tif,.tiff">
                 <button onclick="uploadImage()">上傳圖片</button>
+                <button onclick="createReference()" id="referenceBtn" disabled>建立參考圖面</button>
+                <button onclick="simulateImage()" id="simulateBtn" disabled>模擬出圖</button>
                 <button onclick="analyzeImage()" id="analyzeBtn" disabled>分析</button>
             </div>
             <div class="content">
@@ -175,6 +190,9 @@ def index():
             let displayScale = 1;
             let lastMouseX = 0;
             let lastMouseY = 0;
+
+            document.getElementById('layerSelect').addEventListener('change', refreshReferenceStatus);
+            refreshReferenceStatus();
             
             function loadRects() {
                 const saved = localStorage.getItem('savedRects');
@@ -186,7 +204,7 @@ def index():
             }
             
             function saveRects() {
-                localStorage.setItem('savedRects', JSON.stringify(rects));
+                localStorage.setItem('savedRects', JSON.stringify(getImageRegions()));
             }
             
             function uploadImage() {
@@ -214,14 +232,92 @@ def index():
                             drawCanvas();
                             saveRects();
                             document.getElementById('analyzeBtn').disabled = false;
+                            document.getElementById('referenceBtn').disabled = false;
                             document.getElementById('results').innerHTML = '已加載圖片，調整矩形框後點擊分析';
                         };
-                        imgObj.src = d.url;
+                        imgObj.onerror = () => alert('圖片載入失敗，請確認檔案格式正確');
+                        imgObj.src = d.preview_url;
                     })
                     .catch(e => alert('上傳失敗: ' + e));
             }
+
+            function getImageRegions() {
+                return rects.map(r => ({
+                    x: r.x / displayScale,
+                    y: r.y / displayScale,
+                    w: r.w / displayScale,
+                    h: r.h / displayScale
+                }));
+            }
+
+            function refreshReferenceStatus() {
+                const layer = document.getElementById('layerSelect').value;
+                fetch(`/reference/${layer}`)
+                    .then(r => r.json())
+                    .then(d => {
+                        document.getElementById('simulateBtn').disabled = !d.exists;
+                    })
+                    .catch(e => {
+                        document.getElementById('simulateBtn').disabled = true;
+                        console.error('參考圖面狀態查詢失敗:', e);
+                    });
+            }
+
+            function createReference() {
+                if (!filepath || !img) {
+                    alert('請先上傳圖片');
+                    return;
+                }
+                fetch('/reference', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        filepath: filepath,
+                        layer: document.getElementById('layerSelect').value,
+                        regions: getImageRegions()
+                    })
+                })
+                .then(r => r.json().then(d => {
+                    if (!r.ok) throw new Error(d.error || '建立參考圖面失敗');
+                    return d;
+                }))
+                .then(() => {
+                    document.getElementById('simulateBtn').disabled = false;
+                    document.getElementById('results').textContent = '參考圖面已建立，可按「模擬出圖」產生隨機圖面';
+                })
+                .catch(e => alert(e.message));
+            }
+
+            function simulateImage() {
+                fetch('/simulate', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        layer: document.getElementById('layerSelect').value
+                    })
+                })
+                .then(r => r.json().then(d => {
+                    if (!r.ok) throw new Error(d.error || '模擬出圖失敗');
+                    return d;
+                }))
+                .then(d => {
+                    filepath = d.filepath;
+                    const imgObj = new Image();
+                    imgObj.onload = () => {
+                        img = imgObj;
+                        setupCanvas(d.regions);
+                        drawCanvas();
+                        document.getElementById('analyzeBtn').disabled = false;
+                        document.getElementById('referenceBtn').disabled = false;
+                        document.getElementById('results').textContent = '模擬圖面已產生，可調整矩形框後分析';
+                    };
+                    imgObj.onerror = () => alert('模擬圖面載入失敗');
+                    imgObj.src = d.preview_url;
+                })
+                .catch(e => alert(e.message));
+            }
             
-            function setupCanvas() {
+            function setupCanvas(referenceRegions = null) {
                 const wrapper = canvas.parentElement;
                 const maxWidth = wrapper.clientWidth - 20;
                 const maxHeight = wrapper.clientHeight - 20;
@@ -233,18 +329,21 @@ def index():
                 canvas.width = img.width * displayScale;
                 canvas.height = img.height * displayScale;
                 
-                if (!localStorage.getItem('rectsInitialized')) {
-                    rects[0] = {x: 50*displayScale, y: 50*displayScale, w: 200*displayScale, h: 200*displayScale};
-                    rects[1] = {x: 300*displayScale, y: 50*displayScale, w: 200*displayScale, h: 200*displayScale};
-                    localStorage.setItem('rectsInitialized', 'true');
-                } else {
-                    rects.forEach(r => {
-                        r.x *= displayScale;
-                        r.y *= displayScale;
-                        r.w *= displayScale;
-                        r.h *= displayScale;
-                    });
+                if (referenceRegions) {
+                    rects = referenceRegions;
+                } else if (!localStorage.getItem('savedRects') ||
+                           rects.some(r => r.x >= img.width || r.y >= img.height)) {
+                    rects = [
+                        {x: img.width * 0.05, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6},
+                        {x: img.width * 0.55, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6}
+                    ];
                 }
+                rects.forEach(r => {
+                    r.x *= displayScale;
+                    r.y *= displayScale;
+                    r.w *= displayScale;
+                    r.h *= displayScale;
+                });
                 saveRects();
             }
             
@@ -379,9 +478,9 @@ def index():
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
                         filepath: filepath,
-                        scale: 1 / displayScale,
-                        rect1: {x: rects[0].x / displayScale, y: rects[0].y / displayScale, w: rects[0].w / displayScale, h: rects[0].h / displayScale},
-                        rect2: {x: rects[1].x / displayScale, y: rects[1].y / displayScale, w: rects[1].w / displayScale, h: rects[1].h / displayScale}
+                        scale: 1,
+                        rect1: getImageRegions()[0],
+                        rect2: getImageRegions()[1]
                     })
                 })
                 .then(r => r.json())
@@ -416,9 +515,32 @@ def index():
     '''
     return html
 
+def uploaded_path(filename):
+    safe_filename = secure_filename(filename)
+    path = os.path.realpath(os.path.join(app.config['UPLOAD_FOLDER'], safe_filename))
+    upload_folder = os.path.realpath(app.config['UPLOAD_FOLDER'])
+    if os.path.commonpath([upload_folder, path]) != upload_folder or not os.path.isfile(path):
+        return None
+    return path
+
 @app.route('/uploads/<filename>')
 def uploaded_file(filename):
     return send_from_directory(app.config['UPLOAD_FOLDER'], filename)
+
+@app.route('/preview/<filename>')
+def preview_file(filename):
+    filepath = uploaded_path(filename)
+    if not filepath:
+        return jsonify({"error": "文件不存在"}), 404
+    try:
+        with Image.open(filepath) as image:
+            preview = image.convert('RGB')
+            output = io.BytesIO()
+            preview.save(output, format='PNG')
+            output.seek(0)
+        return send_file(output, mimetype='image/png')
+    except Exception as e:
+        return jsonify({"error": f"無法讀取圖片: {e}"}), 400
 
 @app.route('/upload', methods=['POST'])
 def upload():
@@ -430,7 +552,115 @@ def upload():
     filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
     file.save(filepath)
     
-    return jsonify({"filepath": filepath, "url": f"/uploads/{filename}"})
+    return jsonify({"filepath": filepath, "url": f"/uploads/{filename}", "preview_url": f"/preview/{filename}"})
+
+def reference_path(layer):
+    if layer not in ('SP', 'T1'):
+        return None
+    return os.path.join(app.config['REFERENCE_FOLDER'], f'{layer}.png')
+
+def validate_regions(regions, width, height):
+    if not isinstance(regions, list) or len(regions) != 2:
+        raise ValueError("請設定兩個焊接區域")
+    result = []
+    for region in regions:
+        if not isinstance(region, dict):
+            raise ValueError("焊接區域格式無效")
+        x, y, w, h = (float(region[key]) for key in ('x', 'y', 'w', 'h'))
+        if not all(math.isfinite(value) for value in (x, y, w, h)):
+            raise ValueError("焊接區域座標無效")
+        x1, y1 = max(0, int(x)), max(0, int(y))
+        x2, y2 = min(width, math.ceil(x + w)), min(height, math.ceil(y + h))
+        if w <= 0 or h <= 0 or x2 <= x1 or y2 <= y1:
+            raise ValueError("焊接區域不在圖面內")
+        result.append({'x': x1, 'y': y1, 'w': x2 - x1, 'h': y2 - y1})
+    return result
+
+@app.route('/reference/<layer>')
+def reference_status(layer):
+    path = reference_path(layer)
+    if not path:
+        return jsonify({"error": "不支持的層別"}), 400
+    return jsonify({"exists": os.path.isfile(path)})
+
+@app.route('/reference', methods=['POST'])
+def create_reference():
+    data = request.get_json(silent=True) or {}
+    filepath = data.get('filepath', '')
+    layer = data.get('layer')
+    destination = reference_path(layer)
+    if not destination:
+        return jsonify({"error": "不支持的層別"}), 400
+    if not isinstance(filepath, str) or not filepath:
+        return jsonify({"error": "請先上傳有效圖片"}), 400
+    source = uploaded_path(os.path.basename(filepath))
+    if not source or os.path.realpath(source) != os.path.realpath(filepath):
+        return jsonify({"error": "請先上傳有效圖片"}), 400
+    try:
+        with Image.open(source) as image:
+            regions = validate_regions(data.get('regions'), *image.size)
+            metadata = PngImagePlugin.PngInfo()
+            metadata.add_text('regions', json.dumps(regions))
+            image.convert('RGB').save(destination, format='PNG', pnginfo=metadata)
+        return jsonify({"message": "參考圖面已建立", "layer": layer})
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return jsonify({"error": f"建立參考圖面失敗: {e}"}), 400
+
+@app.route('/simulate', methods=['POST'])
+def simulate():
+    data = request.get_json(silent=True) or {}
+    layer = data.get('layer')
+    reference = reference_path(layer)
+    if not reference:
+        return jsonify({"error": "不支持的層別"}), 400
+    if not os.path.isfile(reference):
+        return jsonify({"error": f"{layer} 尚未建立參考圖面"}), 404
+    try:
+        with Image.open(reference) as image:
+            regions = validate_regions(json.loads(image.info['regions']), *image.size)
+            generated = np.array(image.convert('RGB'))
+        height, width = generated.shape[:2]
+        for region in regions:
+            x, y, w, h = (int(region[key]) for key in ('x', 'y', 'w', 'h'))
+            x1, y1 = max(0, x), max(0, y)
+            x2, y2 = min(width, x + w), min(height, y + h)
+            if x2 <= x1 or y2 <= y1:
+                continue
+            roi_height, roi_width = y2 - y1, x2 - x1
+            rng = np.random.default_rng()
+            coverage = rng.uniform(0.88, 0.99)
+            noise = rng.random((max(2, roi_height // 24), max(2, roi_width // 24)))
+            noise_image = Image.fromarray(np.uint8(noise * 255)).resize((roi_width, roi_height), Image.BICUBIC)
+            noise_image = noise_image.filter(
+                ImageFilter.GaussianBlur(radius=max(1, min(roi_width, roi_height) / 35))
+            )
+            blue_mask = np.asarray(noise_image) >= np.quantile(np.asarray(noise_image), 1 - coverage)
+            region_pixels = generated[y1:y2, x1:x2]
+            brightness = region_pixels.mean(axis=2)
+            blue_pixels = np.stack((
+                np.clip(brightness * 0.22, 15, 70),
+                np.clip(brightness * 0.40, 35, 110),
+                np.clip(brightness + 110, 150, 255)
+            ), axis=2).astype(np.uint8)
+            original_blue = ((region_pixels[:, :, 2].astype(int) > 100) &
+                             (region_pixels[:, :, 2].astype(int) > region_pixels[:, :, 0].astype(int) + 40) &
+                             (region_pixels[:, :, 2].astype(int) > region_pixels[:, :, 1].astype(int) + 40))
+            defect_pixels = ~blue_mask & original_blue
+            region_pixels[defect_pixels] = np.repeat(
+                brightness[defect_pixels, None].astype(np.uint8), 3, axis=1
+            )
+            region_pixels[blue_mask] = blue_pixels[blue_mask]
+        filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        Image.fromarray(generated).save(filepath, format='PNG')
+        return jsonify({
+            "filepath": filepath,
+            "url": f"/uploads/{filename}",
+            "preview_url": f"/preview/{filename}",
+            "regions": regions
+        })
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return jsonify({"error": f"模擬參數無效: {e}"}), 400
 
 def label_connected_components(mask):
     labeled = np.zeros_like(mask, dtype=int)

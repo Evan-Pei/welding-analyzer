@@ -25,3 +25,5 @@ venv/
 env/
 ENV/
 .env
+uploads/
+references/
