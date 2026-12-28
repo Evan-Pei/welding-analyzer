@@ -93,8 +93,8 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(details.get_json()['simulated_rate'], simulated.get_json()['simulated_rate'])
         self.assertGreaterEqual(details.get_json()['simulated_rate'], 88)
         self.assertLessEqual(details.get_json()['simulated_rate'], 98)
-        self.assertGreaterEqual(details.get_json()['weld_similarity'], 85)
-        self.assertLessEqual(details.get_json()['weld_similarity'], 95)
+        self.assertGreaterEqual(details.get_json()['weld_similarity'], 0)
+        self.assertLessEqual(details.get_json()['weld_similarity'], 100)
         self.assertGreaterEqual(details.get_json()['background_similarity'], 70)
         self.assertLessEqual(details.get_json()['background_similarity'], 90)
         with Image.open(uploaded['filepath']) as source:
@@ -147,6 +147,12 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json()['normal_percentage'], 100.0)
 
+    def test_blue_pixel_mask_matches_analysis_boundaries(self):
+        colors = np.array([(60, 59, 101), (61, 59, 101), (0, 0, 100),
+                           (215, 0, 255), (214, 214, 255)], dtype=np.uint8)
+        self.assertEqual(welding_analyzer.blue_pixel_mask(colors).tolist(),
+                         [True, False, False, False, True])
+
     def test_polygon_reference_simulation_measures_both_regions(self):
         uploaded = self.upload_tiff().get_json()
         regions = [
@@ -170,7 +176,7 @@ class ImageWorkflowTests(unittest.TestCase):
             selected[y1:y2, x1:x2] |= mask
         original = np.full((40, 40, 3), 100, dtype=np.uint8)
         for mask, key, low, high in [
-                (selected, 'weld_similarity', 85, 95),
+                (selected, 'weld_similarity', 0, 100),
                 (~selected, 'background_similarity', 70, 90)]:
             similarity = welding_analyzer.rgb_similarity(original[mask], generated[mask])
             self.assertAlmostEqual(similarity, simulated.get_json()[key])
@@ -210,61 +216,7 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertLessEqual(measured, 95)
             self.assertTrue(np.array_equal(original[~selected], generated[~selected]))
 
-    def test_weld_does_not_introduce_orange_pixels(self):
-        colors = [(255, 0, 0), (255, 65, 0), (255, 130, 0),
-                  (255, 255, 0), (30, 30, 220), (160, 30, 160), (80, 80, 80)]
-        original = np.empty((48, len(colors) * 16, 3), dtype=np.uint8)
-        for index, color in enumerate(colors):
-            original[:, index * 16:(index + 1) * 16] = color
-        mask = np.zeros(original.shape[:2], dtype=bool)
-        mask[4:-4, :] = True
-        original_orange = welding_analyzer.orange_pixels(original)
-        self.assertTrue(original_orange.any())
-        for seed in range(12):
-            generated, similarity = welding_analyzer.generate_region(
-                original, mask, True, np.random.default_rng(seed))
-            self.assertFalse(np.any(welding_analyzer.orange_pixels(generated) & ~original_orange & mask))
-            self.assertTrue(np.array_equal(generated[~mask], original[~mask]))
-            self.assertGreaterEqual(similarity, 85)
-            self.assertLessEqual(similarity, 95)
-
-    def test_weld_does_not_introduce_red_pixels(self):
-        colors = [(255, 0, 0), (200, 30, 50), (255, 128, 0), (40, 40, 210),
-                  (118, 20, 20), (139, 60, 60), (60, 60, 60)]
-        original = np.empty((48, len(colors) * 16, 3), dtype=np.uint8)
-        for index, color in enumerate(colors):
-            original[:, index * 16:(index + 1) * 16] = color
-        mask = np.zeros(original.shape[:2], dtype=bool)
-        mask[4:-4, :] = True
-        red_before = welding_analyzer.red_pixels(original)
-        self.assertTrue(red_before[:, :32].all())
-        self.assertFalse(red_before[:, 32:64].any())
-        self.assertFalse(red_before[:, 96:].any())
-        for seed in range(12):
-            generated, similarity = welding_analyzer.generate_region(
-                original, mask, True, np.random.default_rng(seed))
-            self.assertFalse(np.any(welding_analyzer.red_pixels(generated) & ~red_before & mask))
-            self.assertFalse(np.any(welding_analyzer.orange_pixels(generated) &
-                                    ~welding_analyzer.orange_pixels(original) & mask))
-            self.assertTrue(welding_analyzer.red_pixels(generated[mask & red_before]).any())
-            self.assertTrue(np.array_equal(generated[~mask], original[~mask]))
-            self.assertGreaterEqual(similarity, 85)
-            self.assertLessEqual(similarity, 95)
-
-    def test_dark_red_hues_remain_simulatable(self):
-        for color in [(118, 20, 20), (139, 60, 60), (100, 0, 0), (180, 20, 40),
-                      (254, 148, 113), (252, 92, 39)]:
-            original = np.full((31, 1, 3), color, dtype=np.uint8)
-            mask = np.ones(original.shape[:2], dtype=bool)
-            for seed in range(5):
-                generated, similarity = welding_analyzer.generate_region(
-                    original, mask, True, np.random.default_rng(seed))
-                self.assertFalse(np.any(welding_analyzer.red_pixels(generated) &
-                                        ~welding_analyzer.red_pixels(original)))
-                self.assertGreaterEqual(similarity, 85)
-                self.assertLessEqual(similarity, 95)
-
-    def test_simulation_route_preserves_weld_color_restrictions(self):
+    def test_simulation_route_limits_warm_area_and_meets_actual_rate(self):
         uploaded = self.upload_tiff().get_json()
         original = np.full((40, 40, 3), (30, 30, 200), dtype=np.uint8)
         original[5:15, 5:10] = (120, 0, 0)
@@ -279,16 +231,91 @@ class ImageWorkflowTests(unittest.TestCase):
         selected = np.zeros((40, 40), dtype=bool)
         selected[5:15, 5:15] = True
         selected[20:30, 20:30] = True
-        for _ in range(5):
+        for _ in range(8):
             response = self.client.post('/simulate', json={'layer': 'SP'})
             self.assertEqual(response.status_code, 200)
             data = response.get_json()
             with Image.open(data['filepath']) as image:
                 generated = np.asarray(image.convert('RGB'))
-            for classify in (welding_analyzer.red_pixels, welding_analyzer.orange_pixels):
-                self.assertFalse(np.any(selected & classify(generated) & ~classify(original)))
-            self.assertGreaterEqual(data['weld_similarity'], 85)
-            self.assertLessEqual(data['weld_similarity'], 95)
+            warm_after = welding_analyzer.red_pixels(generated) | welding_analyzer.orange_pixels(generated)
+            self.assertLess(warm_after[selected].sum() / selected.sum(), 0.15)
+            actual = self.client.post('/analyze', json={'filepath': data['filepath'], 'regions': regions})
+            self.assertEqual(actual.status_code, 200)
+            self.assertGreater(actual.get_json()['normal_percentage'], 85)
+            self.assertTrue(actual.get_json()['condition_1'])
+            self.assertAlmostEqual(data['weld_similarity'],
+                                   welding_analyzer.rgb_similarity(original[selected], generated[selected]))
+
+    def test_existing_warm_colors_can_move(self):
+        original = np.full((40, 40, 3), (30, 30, 200), dtype=np.uint8)
+        original[5:15, 5:10] = (120, 0, 0)
+        original[20:30, 20:25] = (220, 100, 0)
+        coverage = np.zeros((40, 40), dtype=np.uint8)
+        coverage[5:15, 5:15] = 1
+        coverage[20:30, 20:30] = 1
+        rng = np.random.default_rng(4)
+        candidate, _ = welding_analyzer.generate_region(original, coverage > 0, True, rng)
+        generated = welding_analyzer.enforce_simulation_weld(original, candidate, coverage, rng)
+        warm_before = welding_analyzer.red_pixels(original) | welding_analyzer.orange_pixels(original)
+        warm_after = welding_analyzer.red_pixels(generated) | welding_analyzer.orange_pixels(generated)
+        self.assertTrue(np.any((coverage > 0) & warm_after & ~warm_before))
+        self.assertLess(warm_after[coverage > 0].mean(), 0.15)
+
+    def test_quality_limits_with_overlapping_regions_and_nonblue_references(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 0, 'y': 0, 'w': 30, 'h': 30},
+                   {'x': 10, 'y': 10, 'w': 30, 'h': 30}]
+        selected = np.zeros((40, 40), dtype=bool)
+        selected[:30, :30] = True
+        selected[10:, 10:] = True
+        for color in [(220, 20, 20), (220, 100, 0), (100, 100, 100)]:
+            original = np.full((40, 40, 3), color, dtype=np.uint8)
+            Image.fromarray(original).save(uploaded['filepath'])
+            self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
+            self.assertEqual(self.client.post('/reference', json={
+                'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+            }).status_code, 200)
+            result = self.client.post('/simulate', json={'layer': 'SP'})
+            self.assertEqual(result.status_code, 200, result.get_json())
+            data = result.get_json()
+            with Image.open(data['filepath']) as image:
+                output = np.array(image.convert('RGB'))
+            warm = welding_analyzer.red_pixels(output) | welding_analyzer.orange_pixels(output)
+            self.assertLess(warm[selected].sum() / selected.sum(), 0.15)
+            measured = self.client.post('/analyze', json={'filepath': data['filepath'], 'regions': regions})
+            self.assertEqual(measured.status_code, 200, measured.get_json())
+            self.assertGreater(measured.get_json()['normal_percentage'], 85)
+            self.assertTrue(measured.get_json()['condition_1'])
+            self.assertAlmostEqual(data['weld_similarity'],
+                                   welding_analyzer.rgb_similarity(original[selected], output[selected]))
+            if color == (220, 20, 20):
+                self.assertLess(data['weld_similarity'], 85)
+            if color == (100, 100, 100):
+                self.assertGreaterEqual(data['weld_similarity'], 85)
+
+    def test_simulation_quality_handles_small_and_overlapping_masks(self):
+        for size in (1, 2, 7, 20):
+            image = np.full((size, size, 3), (200, 30, 20), dtype=np.uint8)
+            coverage = np.ones((size, size), dtype=np.uint8)
+            coverage[0, :] = 2
+            for seed in range(5):
+                output = welding_analyzer.enforce_simulation_weld(
+                    image, image, coverage, np.random.default_rng(seed))
+                blue = welding_analyzer.blue_pixel_mask(output)
+                warm = welding_analyzer.red_pixels(output) | welding_analyzer.orange_pixels(output)
+                self.assertLess(warm.mean(), 0.15)
+                self.assertGreater(coverage[blue].sum() / coverage.sum(), 0.85)
+
+    def test_quality_correction_keeps_similarity_below_upper_limit(self):
+        for color in [(60, 60, 101), (210, 210, 252), (0, 0, 255)]:
+            original = np.full((40, 40, 3), color, dtype=np.uint8)
+            coverage = np.ones((40, 40), dtype=np.uint8)
+            for seed in range(5):
+                rng = np.random.default_rng(seed)
+                candidate, _ = welding_analyzer.generate_region(original, coverage > 0, True, rng)
+                result = welding_analyzer.enforce_simulation_weld(original, candidate, coverage, rng)
+                self.assertGreater(welding_analyzer.blue_pixel_mask(result).mean(), 0.85)
+                self.assertLessEqual(welding_analyzer.rgb_similarity(original, result), 95)
 
     def test_simulation_retains_sample_id_and_legacy_fallback(self):
         uploaded = self.upload_tiff().get_json()
@@ -366,6 +393,11 @@ class ImageWorkflowTests(unittest.TestCase):
         }).status_code, 200)
         simulation = self.client.post('/simulate', json={'layer': 'SP'}).get_json()
         path = simulation['filepath']
+        with Image.open(path) as image:
+            metadata = PngImagePlugin.PngInfo()
+            for key, value in image.info.items():
+                metadata.add_text(key, value)
+        Image.new('RGB', (40, 40), (100, 100, 100)).save(path, pnginfo=metadata)
         original = self.client.post('/analyze', json={'filepath': path, 'regions': regions}).get_json()
         self.assertEqual(original['normal_percentage'], 0)
         self.assertFalse(original['condition_1'])
@@ -396,15 +428,6 @@ class ImageWorkflowTests(unittest.TestCase):
                     self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(original, generated))
                     self.assertGreaterEqual(similarity, 85)
                     self.assertLessEqual(similarity, 95)
-
-    def test_dim_orange_hue_can_change_without_becoming_orange(self):
-        original = np.full((31, 1, 3), (60, 30, 0), dtype=np.uint8)
-        mask = np.ones(original.shape[:2], dtype=bool)
-        generated, similarity = welding_analyzer.generate_region(
-            original, mask, True, np.random.default_rng(42))
-        self.assertFalse(welding_analyzer.orange_pixels(generated).any())
-        self.assertGreaterEqual(similarity, 85)
-        self.assertLessEqual(similarity, 95)
 
     def test_background_with_no_unselected_pixels(self):
         original = np.zeros((10, 10, 3), dtype=np.uint8)
