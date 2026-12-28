@@ -237,9 +237,14 @@ class ImageWorkflowTests(unittest.TestCase):
                    'sample_id': '樣品-123'}
         self.assertEqual(self.client.post('/reference', json=payload).status_code, 200)
         simulation = self.client.post('/simulate', json={'layer': 'SP', 'sample_id': '其他'}).get_json()
-        self.assertEqual(simulation['sample_id'], '樣品-123')
+        self.assertEqual(simulation['sample_id'], '其他')
         details = self.client.get('/simulation/' + simulation['filename']).get_json()
-        self.assertEqual(details['sample_id'], '樣品-123')
+        self.assertEqual(details['sample_id'], '其他')
+        without_id = self.client.post('/simulate', json={'layer': 'SP'}).get_json()
+        self.assertEqual(without_id['sample_id'], '樣品-123')
+        blank_id = self.client.post('/simulate', json={'layer': 'SP', 'sample_id': ''}).get_json()
+        self.assertEqual(blank_id['sample_id'], '')
+        self.assertEqual(self.client.post('/simulate', json={'layer': 'SP', 'sample_id': None}).status_code, 400)
 
         reference = welding_analyzer.reference_path('SP')
         with Image.open(reference) as image:

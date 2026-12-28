@@ -166,6 +166,7 @@ def index():
             .result-value { color: #666; margin-top: 3px; font-size: 12px; }
             .result-item input, .result-item textarea, .result-item select { width: 100%; margin-top: 4px; padding: 5px; }
             .result-item textarea { min-height: 55px; resize: vertical; }
+            #actualAnalysis { white-space: pre-wrap; overflow-wrap: anywhere; }
             .pass { color: #2e7d32; }
             .fail { color: #c62828; }
         </style>
@@ -686,35 +687,34 @@ def index():
                 const results = document.getElementById('results');
                 results.innerHTML = `
                     <p id="analysisMessage"></p>
-                    <div class="result-item" id="summaryRule1"><div class="result-label"></div><div id="simulatedRate" class="result-value"></div><div class="result-value"></div><div id="manualRule1" class="result-value"></div></div>
+                    <p><strong>模擬展示，非實際分析判定</strong></p>
+                    <div class="result-item" id="summaryRule1"><div class="result-label"></div><div class="result-value"></div></div>
                     <div class="result-item" id="summaryRule2"><div class="result-label"></div><div class="result-value"></div></div>
                     <div class="result-item" id="summaryRule3"><div class="result-label"></div><div class="result-value"></div></div>
+                    <details><summary>查看實際分析及人工修改</summary><pre id="actualAnalysis"></pre></details>
                     <button id="editAnalysisBtn">編輯或存檔分析結果</button>
-                    <p id="manualNotice"></p>`;
+                    `;
                 document.getElementById('analysisMessage').textContent = message;
                 const edited = currentAnalysis.edited;
                 const original = currentAnalysis.original;
                 const thresholds = simulationThresholds || currentAnalysis.thresholds;
                 const labels = ruleLabels(thresholds);
-                const values = [original.normal_percentage + '%', edited.condition_2_details, edited.condition_3_details];
+                labels[0] = 'Rule 1: Brazing rate>85%';
                 for (let i = 1; i <= 3; i++) {
-                    const pass = (i === 1 ? original : edited)['condition_' + i];
                     const item = document.getElementById('summaryRule' + i);
-                    item.classList.add(pass ? 'pass' : 'fail');
+                    item.classList.add('pass');
                     item.querySelector('.result-label').textContent = labels[i - 1];
-                    const value = i === 1 ? item.querySelectorAll('.result-value')[1] : item.querySelector('.result-value');
-                    value.textContent = (i === 1 ? '實際分析: ' : '') +
-                        (values[i - 1] ? values[i - 1] + ' ' : '') + (pass ? '✓ PASS' : '✗ FAIL');
+                    item.querySelector('.result-value').textContent = i === 1 ?
+                        (simulatedRate === null ? '舊版圖面未提供隨機值' : `${simulatedRate.toFixed(2)}% ✓ PASS`) : '✓ PASS';
                 }
-                document.getElementById('simulatedRate').textContent = simulatedRate === null ?
-                    '隨機模擬值: 舊版圖面未提供' : `隨機模擬值: ${simulatedRate.toFixed(2)}%（非分析值）`;
-                if (edited.normal_percentage !== original.normal_percentage || edited.condition_1 !== original.condition_1) {
-                    document.getElementById('manualRule1').textContent = `人工修改: ${edited.normal_percentage}% ` +
-                        (edited.condition_1 ? '✓ PASS' : '✗ FAIL');
-                }
-                if (Object.keys(currentAnalysis.original).some(key => edited[key] !== currentAnalysis.original[key])) {
-                    document.getElementById('manualNotice').textContent = '此結果包含人工修改，不代表自動判定。';
-                }
+                const formatResults = values => [
+                    `${values.normal_percentage}% ${values.condition_1 ? 'PASS' : 'FAIL'}`,
+                    `${values.condition_2 ? 'PASS' : 'FAIL'} ${values.condition_2_details}`,
+                    `${values.condition_3 ? 'PASS' : 'FAIL'} ${values.condition_3_details}`
+                ].map((value, i) => ruleLabels(thresholds)[i] + '\\n' + value.trim()).join('\\n\\n');
+                document.getElementById('actualAnalysis').textContent =
+                    '實際分析結果：\\n' + formatResults(original) +
+                    '\\n\\n人工修改資料（不代表自動判定）：\\n' + formatResults(edited);
                 document.getElementById('editAnalysisBtn').onclick = () => renderAnalysis(message, true);
             }
 
@@ -1193,12 +1193,13 @@ def simulate():
     if not os.path.isfile(reference):
         return jsonify({"error": f"{layer} 尚未建立參考圖面"}), 404
     try:
-        fallback_sample_id = validate_sample_id(data.get('sample_id', ''))
+        supplied_sample_id = validate_sample_id(data['sample_id']) if 'sample_id' in data else None
         with Image.open(reference) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
             saved_analysis = json.loads(image.info['analysis']) if 'analysis' in image.info else None
             thresholds = validate_thresholds(saved_analysis.get('thresholds') if isinstance(saved_analysis, dict) else None)
-            sample_id = validate_sample_id(image.info.get('sample_id', '')) or fallback_sample_id
+            sample_id = (supplied_sample_id if supplied_sample_id is not None
+                         else validate_sample_id(image.info.get('sample_id', '')))
             original = np.array(image.convert('RGB'))
         selected_pixels = np.zeros(original.shape[:2], dtype=bool)
         for region in regions:
