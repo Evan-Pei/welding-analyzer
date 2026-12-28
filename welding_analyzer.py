@@ -8,7 +8,7 @@ import uuid
 
 import numpy as np
 from flask import Flask, request, jsonify, send_file, send_from_directory
-from PIL import Image, ImageFilter, PngImagePlugin
+from PIL import Image, PngImagePlugin
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
@@ -218,6 +218,8 @@ def index():
                             loadRects();
                             setupCanvas(regions.length === 2 ? regions : d.regions);
                             document.getElementById('analyzeBtn').disabled = false;
+                            document.getElementById('sampleIdDisplay').textContent =
+                                '模擬圖面｜RGB 近似度: ' + d.similarity.toFixed(2) + '%';
                             document.getElementById('results').textContent = '模擬圖面已載入，可獨立縮放、調整區域及分析';
                         };
                         image.onerror = () => {
@@ -713,6 +715,38 @@ def create_reference():
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"建立參考圖面失敗: {e}"}), 400
 
+def rgb_similarity(original, generated):
+    difference = np.abs(original.astype(np.int16) - generated.astype(np.int16)).mean()
+    return float(100 * (1 - difference / 255))
+
+def generate_similar_image(original, selected):
+    rng = np.random.default_rng()
+    height, width = original.shape[:2]
+    noise = rng.integers(0, 256, (max(2, height // 24), max(2, width // 24), 3), dtype=np.uint8)
+    smooth = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
+    source = original[selected].astype(np.int16)
+    amplitude = 32 + smooth[selected].astype(float) / 255 * 32
+    direction = np.where(source <= 127, 1, -1)
+    maximum_difference = float(amplitude.sum() / original.size / 255)
+    upper = min(0.099, maximum_difference * 0.95)
+    if upper <= 0.0101:
+        raise ValueError("焊接區域太小，無法在保留區域外原圖及小幅色差下達到 90～99% 近似度，請擴大選取區域")
+    target = rng.uniform(0.0101, upper)
+    low, high = 0.0, 1.0
+    generated = original.copy()
+    for _ in range(24):
+        factor = (low + high) / 2
+        delta = np.rint(amplitude * factor).astype(np.int16)
+        if delta.sum() / original.size / 255 < target:
+            low = factor
+        else:
+            high = factor
+    generated[selected] = (source + delta * direction).astype(np.uint8)
+    similarity = rgb_similarity(original, generated)
+    if not 90 <= similarity <= 99:
+        raise ValueError("無法產生符合 90～99% RGB 近似度的圖面，請調整選取區域")
+    return generated, similarity
+
 @app.route('/simulate', methods=['POST'])
 def simulate():
     data = request.get_json(silent=True) or {}
@@ -725,44 +759,25 @@ def simulate():
     try:
         with Image.open(reference) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
-            generated = np.array(image.convert('RGB'))
+            original = np.array(image.convert('RGB'))
+        selected_pixels = np.zeros(original.shape[:2], dtype=bool)
         for region in regions:
             (x1, y1, x2, y2), selected = region_mask(region)
-            roi_height, roi_width = y2 - y1, x2 - x1
-            rng = np.random.default_rng()
-            coverage = rng.uniform(0.88, 0.99)
-            noise = rng.random((max(2, roi_height // 24), max(2, roi_width // 24)))
-            noise_image = Image.fromarray(np.uint8(noise * 255)).resize((roi_width, roi_height), Image.BICUBIC)
-            noise_image = noise_image.filter(
-                ImageFilter.GaussianBlur(radius=max(1, min(roi_width, roi_height) / 35))
-            )
-            blue_mask = selected & (np.asarray(noise_image) >= np.quantile(np.asarray(noise_image)[selected], 1 - coverage))
-            region_pixels = generated[y1:y2, x1:x2]
-            brightness = region_pixels.mean(axis=2)
-            blue_pixels = np.stack((
-                np.clip(brightness * 0.22, 15, 70),
-                np.clip(brightness * 0.40, 35, 110),
-                np.clip(brightness + 110, 150, 255)
-            ), axis=2).astype(np.uint8)
-            original_blue = ((region_pixels[:, :, 2].astype(int) > 100) &
-                             (region_pixels[:, :, 2].astype(int) > region_pixels[:, :, 0].astype(int) + 40) &
-                             (region_pixels[:, :, 2].astype(int) > region_pixels[:, :, 1].astype(int) + 40))
-            defect_pixels = selected & ~blue_mask & original_blue
-            region_pixels[defect_pixels] = np.repeat(
-                brightness[defect_pixels, None].astype(np.uint8), 3, axis=1
-            )
-            region_pixels[blue_mask] = blue_pixels[blue_mask]
+            selected_pixels[y1:y2, x1:x2] |= selected
+        generated, similarity = generate_similar_image(original, selected_pixels)
         filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
         metadata = PngImagePlugin.PngInfo()
         metadata.add_text('regions', json.dumps(regions))
+        metadata.add_text('similarity', str(similarity))
         Image.fromarray(generated).save(filepath, format='PNG', pnginfo=metadata)
         return jsonify({
             "filename": filename,
             "filepath": filepath,
             "url": f"/uploads/{filename}",
             "preview_url": f"/preview/{filename}",
-            "regions": regions
+            "regions": regions,
+            "similarity": similarity
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬參數無效: {e}"}), 400
@@ -775,10 +790,12 @@ def simulation_details(filename):
     try:
         with Image.open(filepath) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
+            similarity = float(image.info['similarity'])
         return jsonify({
             "filepath": os.path.join(app.config['UPLOAD_FOLDER'], filename),
             "preview_url": f"/preview/{filename}",
-            "regions": regions
+            "regions": regions,
+            "similarity": similarity
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬圖面載入失敗: {e}"}), 400

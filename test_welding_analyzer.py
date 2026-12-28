@@ -80,6 +80,9 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(details.status_code, 200)
         self.assertEqual(details.get_json()['regions'], regions)
         self.assertEqual(details.get_json()['filepath'], simulated.get_json()['filepath'])
+        self.assertEqual(details.get_json()['similarity'], simulated.get_json()['similarity'])
+        self.assertGreaterEqual(details.get_json()['similarity'], 90)
+        self.assertLessEqual(details.get_json()['similarity'], 99)
         with Image.open(uploaded['filepath']) as source:
             self.assertTrue(np.all(np.asarray(source) == 100))
         with Image.open(welding_analyzer.reference_path('SP')) as source:
@@ -170,6 +173,33 @@ class ImageWorkflowTests(unittest.TestCase):
             'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': [crossing, crossing]
         })
         self.assertEqual(response.status_code, 400)
+
+    def test_similarity_preserves_colors_and_meets_measured_range(self):
+        colors = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0),
+                  (0, 0, 0), (255, 255, 255)]
+        original = np.zeros((60, 120, 3), dtype=np.uint8)
+        for index, color in enumerate(colors):
+            original[:, index * 20:(index + 1) * 20] = color
+        selected = np.zeros((60, 120), dtype=bool)
+        selected[10:50, :] = True
+        for _ in range(10):
+            generated, similarity = welding_analyzer.generate_similar_image(original, selected)
+            measured = 100 * (1 - np.abs(
+                original.astype(float) - generated.astype(float)).mean() / 255)
+            self.assertAlmostEqual(similarity, measured)
+            self.assertGreaterEqual(measured, 90)
+            self.assertLessEqual(measured, 99)
+            self.assertTrue(np.array_equal(original[~selected], generated[~selected]))
+            self.assertLessEqual(np.abs(original.astype(int) - generated.astype(int)).max(), 64)
+            self.assertTrue(np.all(generated[20, :20, 0] > generated[20, :20, 2]))
+            self.assertTrue(np.all(generated[20, 20:40, 1] > generated[20, 20:40, 2]))
+
+    def test_similarity_rejects_insufficient_selected_area(self):
+        original = np.zeros((100, 100, 3), dtype=np.uint8)
+        selected = np.zeros((100, 100), dtype=bool)
+        selected[0, 0] = True
+        with self.assertRaisesRegex(ValueError, '焊接區域太小'):
+            welding_analyzer.generate_similar_image(original, selected)
 
 
 if __name__ == '__main__':
