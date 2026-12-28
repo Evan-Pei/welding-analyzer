@@ -217,6 +217,8 @@ def index():
                         <button onclick="changeZoom(1 / 1.25)">縮小 −</button>
                         <button onclick="changeZoom(1.25)">放大 ＋</button>
                         <button onclick="fitImage()">符合視窗</button>
+                        <button id="deleteRegionsBtn" onclick="deleteRegions()" disabled>刪除框選框</button>
+                        <button id="restoreRegionsBtn" onclick="restoreRegions()" disabled>重新建立框選框</button>
                         <span id="zoomLevel">100%</span>
                         <span>拖曳端點調整，雙擊邊線新增端點，拖曳區域移動</span>
                     </div>
@@ -237,6 +239,7 @@ def index():
             let analysisDirty = false;
             let simulationThresholds = null;
             let simulatedRate = null;
+            let regionRevision = 0;
             const viewport = document.getElementById('viewport');
             const params = new URLSearchParams(window.location.search);
             const simulationFile = params.get('simulation');
@@ -265,9 +268,8 @@ def index():
                         image.onload = () => {
                             filepath = d.filepath;
                             img = image;
-                            loadRects();
-                            setupCanvas(regions.length === 2 ? regions : d.regions);
-                            document.getElementById('analyzeBtn').disabled = false;
+                            const hasSavedRects = loadRects();
+                            setupCanvas(hasSavedRects ? null : d.regions, hasSavedRects && regions.length === 0);
                             document.getElementById('sampleIdDisplay').textContent = 'Sample ID: ' + (d.sample_id || 'N/A');
                             document.getElementById('similarityDisplay').textContent =
                                 d.weld_similarity === null ? '舊版模擬圖面｜全圖 RGB 近似度: ' + d.similarity.toFixed(2) + '%' :
@@ -288,14 +290,17 @@ def index():
             
             function loadRects() {
                 const saved = localStorage.getItem(regionStorageKey);
+                regions = [];
                 if (saved) {
                     try {
                         const parsed = JSON.parse(saved);
-                        if (Array.isArray(parsed) && parsed.length === 2) {
+                        if (Array.isArray(parsed) && (parsed.length === 0 || parsed.length === 2)) {
                             regions = parsed.map(toPolygon);
+                            return true;
                         }
                     } catch (e) { console.error('讀取選取區域失敗:', e); }
                 }
+                return false;
             }
             
             function saveRects() {
@@ -316,8 +321,6 @@ def index():
                 const sampleId = document.getElementById('sampleId').value || 'N/A';
                 document.getElementById('sampleIdDisplay').textContent = `Sample ID: ${sampleId}`;
                 
-                loadRects();
-                
                 const formData = new FormData();
                 formData.append('file', file);
                 
@@ -332,11 +335,10 @@ def index():
                             img = imgObj;
                             currentAnalysis = null;
                             analysisDirty = false;
-                            setupCanvas();
+                            const hasSavedRects = loadRects();
+                            setupCanvas(null, hasSavedRects && regions.length === 0);
                             drawCanvas();
                             saveRects();
-                            document.getElementById('analyzeBtn').disabled = false;
-                            document.getElementById('referenceBtn').disabled = false;
                             loadSavedAnalysis('已加載圖片，調整兩個選取區域後點擊分析');
                         };
                         imgObj.onerror = () => alert('圖片載入失敗，請確認檔案格式正確');
@@ -365,6 +367,10 @@ def index():
             function createReference() {
                 if (!filepath || !img) {
                     alert('請先上傳圖片');
+                    return;
+                }
+                if (regions.length !== 2) {
+                    alert('請先重新建立兩個框選框');
                     return;
                 }
                 if (analysisDirty) {
@@ -444,18 +450,52 @@ def index():
                 });
             }
             
-            function setupCanvas(referenceRegions = null) {
+            function updateRegionButtons() {
+                const ready = !!img, hasRegions = regions.length === 2;
+                document.getElementById('deleteRegionsBtn').disabled = !ready || !hasRegions;
+                document.getElementById('restoreRegionsBtn').disabled = !ready || hasRegions;
+                document.getElementById('analyzeBtn').disabled = !ready || !hasRegions;
+                if (!simulationFile) document.getElementById('referenceBtn').disabled = !ready || !hasRegions;
+            }
+
+            function deleteRegions() {
+                if (!img || regions.length !== 2) return;
+                if (analysisDirty && !confirm('目前分析資料尚未存檔，刪除框選框會捨棄修改。繼續？')) return;
+                regionRevision++;
+                regions = [];
+                drag = null;
+                currentAnalysis = null;
+                analysisDirty = false;
+                saveRects();
+                drawCanvas();
+                updateRegionButtons();
+                if (simulationFile) {
+                    document.getElementById('simulationAnalysisControls').hidden = true;
+                    document.querySelector('#simulationAnalysisControls details').open = false;
+                }
+                document.getElementById('results').textContent = '框選框已刪除，請重新建立後再分析';
+            }
+
+            function restoreRegions() {
+                if (!img || regions.length === 2) return;
+                regionRevision++;
+                setupCanvas();
+                document.getElementById('results').textContent = '框選框已重新建立，請調整後重新分析';
+            }
+
+            function setupCanvas(referenceRegions = null, preserveEmpty = false) {
                 if (referenceRegions) regions = referenceRegions.map(toPolygon);
-                if (regions.length !== 2 || regions.some(r =>
+                if (!(preserveEmpty && regions.length === 0) && (regions.length !== 2 || regions.some(r =>
                     !Array.isArray(r.points) || r.points.length < 3 ||
                     r.points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y) ||
-                                       p.x < 0 || p.y < 0 || p.x > img.width || p.y > img.height))) {
+                                       p.x < 0 || p.y < 0 || p.x > img.width || p.y > img.height)))) {
                     regions = [
                         {x: img.width * 0.05, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6},
                         {x: img.width * 0.55, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6}
                     ].map(toPolygon);
                 }
                 saveRects();
+                updateRegionButtons();
                 fitImage();
             }
 
@@ -589,9 +629,14 @@ def index():
                     alert('請先上傳圖片');
                     return;
                 }
+                if (regions.length !== 2) {
+                    alert('請先重新建立兩個框選框');
+                    return;
+                }
                 if (analysisDirty && !confirm('目前修改尚未存檔，重新分析會捨棄修改。繼續？')) return;
                 const analyzedRegions = JSON.parse(JSON.stringify(getImageRegions()));
                 const analyzedFile = filepath;
+                const analyzedRevision = regionRevision;
                 
                 document.getElementById('results').innerHTML = '分析中...';
                 if (simulationFile) {
@@ -610,7 +655,7 @@ def index():
                 .then(r => r.json())
                 .then(d => {
                     const resultsDiv = document.getElementById('results');
-                    if (filepath !== analyzedFile) return;
+                    if (filepath !== analyzedFile || regionRevision !== analyzedRevision) return;
                     if (d.error) {
                         resultsDiv.textContent = '分析錯誤: ' + d.error;
                         return;
@@ -622,7 +667,8 @@ def index():
                     renderAnalysis('分析完成，請確認或編輯後按「存檔」');
                 })
                 .catch(e => {
-                    document.getElementById('results').textContent = '分析失敗: ' + e.message;
+                    if (filepath === analyzedFile && regionRevision === analyzedRevision)
+                        document.getElementById('results').textContent = '分析失敗: ' + e.message;
                 });
             }
 
@@ -741,13 +787,18 @@ def index():
                 currentAnalysis = null;
                 analysisDirty = false;
                 const loadedFile = filepath;
+                const loadedRevision = regionRevision;
+                if (regions.length === 0) {
+                    document.getElementById('results').textContent = '框選框已刪除，請重新建立後再分析';
+                    return;
+                }
                 fetch('/analysis-data?filepath=' + encodeURIComponent(loadedFile))
                     .then(r => r.json().then(d => {
                         if (!r.ok) throw new Error(d.error || '讀取分析資料失敗');
                         return d;
                     }))
                     .then(d => {
-                        if (filepath !== loadedFile) return;
+                        if (filepath !== loadedFile || regionRevision !== loadedRevision) return;
                         if (d.analysis) {
                             currentAnalysis = d.analysis;
                             setupCanvas(d.analysis.regions);
@@ -757,7 +808,7 @@ def index():
                         } else document.getElementById('results').textContent = message;
                     })
                     .catch(e => {
-                        if (filepath === loadedFile) document.getElementById('results').textContent = '讀取分析資料失敗: ' + e.message;
+                        if (filepath === loadedFile && regionRevision === loadedRevision) document.getElementById('results').textContent = '讀取分析資料失敗: ' + e.message;
                     });
             }
 
@@ -790,6 +841,7 @@ def index():
                 const record = {...currentAnalysis, edited, thresholds};
                 const savedFile = filepath;
                 const fields = document.querySelectorAll('#results input, #results textarea, #results select, #saveAnalysisBtn');
+                document.getElementById('deleteRegionsBtn').disabled = true;
                 const disabledStates = Array.from(fields, element => element.disabled);
                 fields.forEach(element => { element.disabled = true; });
                 fetch('/analysis-data', {
@@ -804,10 +856,12 @@ def index():
                     if (filepath !== savedFile) return;
                     currentAnalysis = d.analysis;
                     analysisDirty = false;
+                    updateRegionButtons();
                     renderAnalysis('分析資料已存檔；人工判定不會自動重新計算');
                 })
                 .catch(e => {
                     fields.forEach((element, index) => { element.disabled = disabledStates[index]; });
+                    updateRegionButtons();
                     alert(e.message);
                 });
             }
