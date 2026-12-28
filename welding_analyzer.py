@@ -117,6 +117,14 @@ def index():
             }
             .canvas-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
             .canvas-viewport { width: 100%; height: calc(100% - 45px); overflow: auto; }
+            .simulation-toolbar { display: none; }
+            .simulation-view .upload-section { display: none; }
+            .simulation-view .simulation-toolbar {
+                display: flex; align-items: center; flex-wrap: wrap; gap: 12px;
+                background: white; padding: 8px 12px; border-radius: 10px;
+            }
+            .simulation-view .canvas-tools { margin: 0; flex-wrap: wrap; }
+            .simulation-view .canvas-viewport { height: 100%; }
             canvas {
                 display: block;
                 border: 1px solid #ddd;
@@ -164,9 +172,12 @@ def index():
     </head>
     <body>
         <div class="container">
+            <div class="simulation-toolbar" id="simulationToolbar">
+                <strong id="similarityDisplay">模擬圖面載入中...</strong>
+            </div>
             <div class="upload-section">
                 <label>Sample ID:</label>
-                <input type="text" id="sampleId" placeholder="輸入 Sample ID">
+                <input type="text" id="sampleId" maxlength="100" placeholder="輸入 Sample ID">
                 <label for="layerSelect">選擇層別:</label>
                 <select id="layerSelect">
                     <option value="SP">SP</option>
@@ -213,8 +224,12 @@ def index():
             const regionStorageKey = simulationFile ? 'simulationRects:' + simulationFile : 'savedRects';
 
             if (simulationFile) {
+                document.body.classList.add('simulation-view');
                 document.title = '模擬圖面分析';
-                document.getElementById('sampleIdDisplay').textContent = '模擬圖面';
+                document.getElementById('sampleIdDisplay').textContent = 'Sample ID: 載入中...';
+                const simulationToolbar = document.getElementById('simulationToolbar');
+                simulationToolbar.appendChild(document.querySelector('.canvas-tools'));
+                simulationToolbar.appendChild(document.getElementById('analyzeBtn'));
                 for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'simulateBtn', 'viewReferenceBtn']) {
                     document.getElementById(id).disabled = true;
                 }
@@ -233,7 +248,8 @@ def index():
                             loadRects();
                             setupCanvas(regions.length === 2 ? regions : d.regions);
                             document.getElementById('analyzeBtn').disabled = false;
-                            document.getElementById('sampleIdDisplay').textContent =
+                            document.getElementById('sampleIdDisplay').textContent = 'Sample ID: ' + (d.sample_id || 'N/A');
+                            document.getElementById('similarityDisplay').textContent =
                                 d.weld_similarity === null ? '舊版模擬圖面｜全圖 RGB 近似度: ' + d.similarity.toFixed(2) + '%' :
                                 '模擬圖面｜焊接區: ' + d.weld_similarity.toFixed(2) +
                                 '%｜非焊接區: ' + (d.background_similarity === null ? '無' : d.background_similarity.toFixed(2) + '%');
@@ -341,7 +357,8 @@ def index():
                     body: JSON.stringify({
                         filepath: filepath,
                         layer: document.getElementById('layerSelect').value,
-                        regions: getImageRegions()
+                        regions: getImageRegions(),
+                        sample_id: document.getElementById('sampleId').value.trim() || 'N/A'
                     })
                 })
                 .then(r => r.json().then(d => {
@@ -389,7 +406,8 @@ def index():
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
-                        layer: document.getElementById('layerSelect').value
+                        layer: document.getElementById('layerSelect').value,
+                        sample_id: document.getElementById('sampleId').value.trim() || 'N/A'
                     })
                 })
                 .then(r => r.json().then(d => {
@@ -584,7 +602,11 @@ def index():
                 });
             }
 
-            function renderAnalysis(message) {
+            function renderAnalysis(message, editing = false) {
+                if (simulationFile && !editing) {
+                    renderSimulationSummary(message);
+                    return;
+                }
                 const results = document.getElementById('results');
                 results.innerHTML = `
                     <p id="analysisMessage"></p>
@@ -643,6 +665,38 @@ def index():
                 });
             }
 
+            function renderSimulationSummary(message) {
+                const results = document.getElementById('results');
+                results.innerHTML = `
+                    <p id="analysisMessage"></p>
+                    <div class="result-item" id="summaryRule1"><div class="result-label"></div><div class="result-value"></div></div>
+                    <div class="result-item" id="summaryRule2"><div class="result-label"></div><div class="result-value"></div></div>
+                    <div class="result-item" id="summaryRule3"><div class="result-label"></div><div class="result-value"></div></div>
+                    <button id="editAnalysisBtn">編輯或存檔分析結果</button>
+                    <p id="manualNotice"></p>`;
+                document.getElementById('analysisMessage').textContent = message;
+                const edited = currentAnalysis.edited;
+                const thresholds = simulationThresholds || currentAnalysis.thresholds;
+                const labels = thresholds ? [
+                    `Rule 1: 焊接率 > ${thresholds.brazing_rate_min}%`,
+                    `Rule 2: 缺陷寬度 ≤ 焊接寬度 ${thresholds.defect_width_max}%`,
+                    `Rule 3: 缺陷 > ${thresholds.defect_size_min} mm 時，距邊 ≥ ${thresholds.edge_distance_min} mm`
+                ] : ['Rule 1: 焊接率', 'Rule 2: 缺陷寬度', 'Rule 3: 缺陷尺寸及距邊'];
+                const values = [edited.normal_percentage + '%', edited.condition_2_details, edited.condition_3_details];
+                for (let i = 1; i <= 3; i++) {
+                    const pass = edited['condition_' + i];
+                    const item = document.getElementById('summaryRule' + i);
+                    item.classList.add(pass ? 'pass' : 'fail');
+                    item.querySelector('.result-label').textContent = labels[i - 1];
+                    item.querySelector('.result-value').textContent =
+                        (values[i - 1] ? values[i - 1] + ' ' : '') + (pass ? '✓ PASS' : '✗ FAIL');
+                }
+                if (Object.keys(currentAnalysis.original).some(key => edited[key] !== currentAnalysis.original[key])) {
+                    document.getElementById('manualNotice').textContent = '此結果包含人工修改，不代表自動判定。';
+                }
+                document.getElementById('editAnalysisBtn').onclick = () => renderAnalysis(message, true);
+            }
+
             function loadSavedAnalysis(message) {
                 currentAnalysis = null;
                 analysisDirty = false;
@@ -658,6 +712,8 @@ def index():
                             currentAnalysis = d.analysis;
                             setupCanvas(d.analysis.regions);
                             renderAnalysis('已載入此圖先前存檔的分析資料及選取區域');
+                        } else if (simulationFile && simulationThresholds) {
+                            analyzeImage();
                         } else document.getElementById('results').textContent = message;
                     })
                     .catch(e => {
@@ -801,6 +857,11 @@ def validate_thresholds(values):
             raise ValueError("判定門檻無效")
         result[key] = value
     return result
+
+def validate_sample_id(value):
+    if not isinstance(value, str) or len(value) > 100 or any(ord(char) < 32 for char in value):
+        raise ValueError("Sample ID 格式無效")
+    return value.strip()
 
 def validate_analysis(data, size):
     if not isinstance(data, dict):
@@ -978,6 +1039,7 @@ def create_reference():
     if not destination:
         return jsonify({"error": "不支持的層別"}), 400
     try:
+        sample_id = validate_sample_id(data.get('sample_id', ''))
         source = analysis_source(filepath)
         with Image.open(source) as image:
             regions = validate_regions(data.get('regions'), *image.size)
@@ -988,6 +1050,7 @@ def create_reference():
                     return jsonify({"error": "選取區域與已存分析資料不同，請重新分析並存檔"}), 400
             metadata = PngImagePlugin.PngInfo()
             metadata.add_text('regions', json.dumps(regions))
+            metadata.add_text('sample_id', sample_id)
             if saved_analysis:
                 metadata.add_text('analysis', json.dumps(saved_analysis, ensure_ascii=False))
             temporary_path = None
@@ -1007,6 +1070,13 @@ def create_reference():
 def rgb_similarity(original, generated):
     difference = np.abs(original.astype(np.int16) - generated.astype(np.int16)).mean()
     return float(100 * (1 - difference / 255))
+
+def orange_pixels(pixels):
+    rgb = pixels.astype(np.int16)
+    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    chroma = red - blue
+    return ((red >= 140) & (red > green) & (green > blue) & (chroma >= 70) &
+            (4 * (green - blue) >= chroma) & (20 * (green - blue) <= 19 * chroma))
 
 def generate_region(original, mask, is_weld, rng=None):
     if not mask.any():
@@ -1032,6 +1102,9 @@ def generate_region(original, mask, is_weld, rng=None):
     budget = target * 255 * source.size
     score = field[ys, xs, 2]
     eligible = np.any(warp_difference != 0, axis=1)
+    original_orange = orange_pixels(source) if is_weld else None
+    if is_weld:
+        eligible &= original_orange | ~orange_pixels(warped)
     lo, hi = -1, 255
     while hi - lo > 1:
         threshold = (lo + hi) // 2
@@ -1044,19 +1117,37 @@ def generate_region(original, mask, is_weld, rng=None):
     chosen = eligible & (score > hi)
     difference = np.zeros_like(source)
     difference[chosen] = warp_difference[chosen]
-    minimum = (40 if is_weld else 110) + score[:, None].astype(np.int16) // 16
-    direction = np.where(source <= 127, 1, -1)
-    texture = minimum[~chosen] * direction[~chosen]
+    remaining = source[~chosen]
+    if is_weld:
+        lighten = remaining.mean(axis=1, keepdims=True) <= 127
+        red, green, blue = remaining[:, 0], remaining[:, 1], remaining[:, 2]
+        near_orange = ((red > green) & (green > blue) &
+                       (5 * (green - blue) >= red - blue))
+        lighten &= ~near_orange[:, None]
+        texture = np.where(lighten, 255 - remaining, -remaining)
+        remaining_orange = original_orange[~chosen]
+    else:
+        minimum = 110 + score[:, None].astype(np.int16) // 16
+        texture = minimum[~chosen] * np.where(remaining <= 127, 1, -1)
     warp_cost = np.abs(difference[chosen]).sum()
     low, high = 0.0, 1.0
+    best_error = float('inf')
+    best_delta = None
     for _ in range(24):
         factor = (low + high) / 2
         delta = np.rint(texture * factor).astype(np.int16)
-        if warp_cost + np.abs(delta).sum() < budget:
+        if is_weld:
+            new_orange = ~remaining_orange & orange_pixels(remaining + delta)
+            delta[new_orange] = 0
+        cost = warp_cost + np.abs(delta).sum()
+        if abs(cost - budget) < best_error:
+            best_error = abs(cost - budget)
+            best_delta = delta.copy()
+        if cost < budget:
             low = factor
         else:
             high = factor
-    difference[~chosen] = delta
+    difference[~chosen] = best_delta
     generated = original.copy()
     generated[ys, xs] = np.clip(source + difference, 0, 255).astype(np.uint8)
     similarity = rgb_similarity(original[mask], generated[mask])
@@ -1081,10 +1172,12 @@ def simulate():
     if not os.path.isfile(reference):
         return jsonify({"error": f"{layer} 尚未建立參考圖面"}), 404
     try:
+        fallback_sample_id = validate_sample_id(data.get('sample_id', ''))
         with Image.open(reference) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
             saved_analysis = json.loads(image.info['analysis']) if 'analysis' in image.info else None
             thresholds = validate_thresholds(saved_analysis.get('thresholds') if isinstance(saved_analysis, dict) else None)
+            sample_id = validate_sample_id(image.info.get('sample_id', '')) or fallback_sample_id
             original = np.array(image.convert('RGB'))
         selected_pixels = np.zeros(original.shape[:2], dtype=bool)
         for region in regions:
@@ -1102,6 +1195,7 @@ def simulate():
         metadata.add_text('weld_similarity', str(weld_similarity))
         metadata.add_text('background_similarity', json.dumps(background_similarity))
         metadata.add_text('thresholds', json.dumps(thresholds))
+        metadata.add_text('sample_id', sample_id)
         Image.fromarray(generated).save(filepath, format='PNG', pnginfo=metadata)
         return jsonify({
             "filename": filename,
@@ -1112,7 +1206,8 @@ def simulate():
             "similarity": similarity,
             "weld_similarity": weld_similarity,
             "background_similarity": background_similarity,
-            "thresholds": thresholds
+            "thresholds": thresholds,
+            "sample_id": sample_id
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬參數無效: {e}"}), 400
@@ -1129,6 +1224,7 @@ def simulation_details(filename):
             weld_similarity = float(image.info['weld_similarity']) if 'weld_similarity' in image.info else None
             background_similarity = json.loads(image.info['background_similarity']) if 'background_similarity' in image.info else None
             thresholds = validate_thresholds(json.loads(image.info['thresholds'])) if 'thresholds' in image.info else None
+            sample_id = validate_sample_id(image.info.get('sample_id', ''))
         return jsonify({
             "filepath": os.path.join(app.config['UPLOAD_FOLDER'], filename),
             "preview_url": f"/preview/{filename}",
@@ -1136,7 +1232,8 @@ def simulation_details(filename):
             "similarity": similarity,
             "weld_similarity": weld_similarity,
             "background_similarity": background_similarity,
-            "thresholds": thresholds
+            "thresholds": thresholds,
+            "sample_id": sample_id
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬圖面載入失敗: {e}"}), 400

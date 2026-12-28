@@ -207,6 +207,50 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertLessEqual(measured, 95)
             self.assertTrue(np.array_equal(original[~selected], generated[~selected]))
 
+    def test_weld_does_not_introduce_orange_pixels(self):
+        colors = [(255, 0, 0), (255, 65, 0), (255, 130, 0),
+                  (255, 255, 0), (30, 30, 220), (160, 30, 160), (80, 80, 80)]
+        original = np.empty((48, len(colors) * 16, 3), dtype=np.uint8)
+        for index, color in enumerate(colors):
+            original[:, index * 16:(index + 1) * 16] = color
+        mask = np.zeros(original.shape[:2], dtype=bool)
+        mask[4:-4, :] = True
+        original_orange = welding_analyzer.orange_pixels(original)
+        self.assertTrue(original_orange.any())
+        for seed in range(12):
+            generated, similarity = welding_analyzer.generate_region(
+                original, mask, True, np.random.default_rng(seed))
+            self.assertFalse(np.any(welding_analyzer.orange_pixels(generated) & ~original_orange & mask))
+            self.assertTrue(np.array_equal(generated[~mask], original[~mask]))
+            self.assertGreaterEqual(similarity, 85)
+            self.assertLessEqual(similarity, 95)
+
+    def test_simulation_retains_sample_id_and_legacy_fallback(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 5, 'y': 5, 'w': 10, 'h': 10},
+                   {'x': 20, 'y': 20, 'w': 10, 'h': 10}]
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
+        payload = {'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions,
+                   'sample_id': '樣品-123'}
+        self.assertEqual(self.client.post('/reference', json=payload).status_code, 200)
+        simulation = self.client.post('/simulate', json={'layer': 'SP', 'sample_id': '其他'}).get_json()
+        self.assertEqual(simulation['sample_id'], '樣品-123')
+        details = self.client.get('/simulation/' + simulation['filename']).get_json()
+        self.assertEqual(details['sample_id'], '樣品-123')
+
+        reference = welding_analyzer.reference_path('SP')
+        with Image.open(reference) as image:
+            image.load()
+            metadata = PngImagePlugin.PngInfo()
+            for key, value in image.info.items():
+                if key != 'sample_id':
+                    metadata.add_text(key, value)
+            image.save(reference, pnginfo=metadata)
+        legacy = self.client.post('/simulate', json={'layer': 'SP', 'sample_id': '舊圖備用'})
+        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(self.client.get('/simulation/' + legacy.get_json()['filename']).get_json()['sample_id'], '舊圖備用')
+        self.assertEqual(self.client.post('/reference', json=dict(payload, sample_id=None)).status_code, 400)
+
     def test_simulation_randomizes_shapes_in_both_regions(self):
         original = np.empty((120, 160, 3), dtype=np.uint8)
         original[:] = (180, 25, 25)
@@ -240,6 +284,15 @@ class ImageWorkflowTests(unittest.TestCase):
                     self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(original, generated))
                     self.assertGreaterEqual(similarity, 85)
                     self.assertLessEqual(similarity, 95)
+
+    def test_dim_orange_hue_can_change_without_becoming_orange(self):
+        original = np.full((31, 1, 3), (118, 69, 20), dtype=np.uint8)
+        mask = np.ones(original.shape[:2], dtype=bool)
+        generated, similarity = welding_analyzer.generate_region(
+            original, mask, True, np.random.default_rng(42))
+        self.assertFalse(welding_analyzer.orange_pixels(generated).any())
+        self.assertGreaterEqual(similarity, 85)
+        self.assertLessEqual(similarity, 95)
 
     def test_background_with_no_unselected_pixels(self):
         original = np.zeros((10, 10, 3), dtype=np.uint8)
