@@ -2,6 +2,7 @@ import io
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, PngImagePlugin
@@ -233,7 +234,89 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(similarity, 85)
         self.assertLessEqual(similarity, 95)
 
-    def test_simulation_limits_warm_components_without_enforcing_rule_one(self):
+    def test_simulated_weld_reduces_warm_area_and_preserves_similarity(self):
+        image = np.full((40, 60, 3), (30, 30, 200), dtype=np.uint8)
+        image[5:25, 5:20] = (220, 30, 20)
+        image[10:30, 30:50] = (220, 100, 0)
+        selected = np.zeros((40, 60), dtype=bool)
+        selected[3:35, 3:55] = True
+        reference_count = int((welding_analyzer.warm_pixel_mask(image) & selected).sum())
+        outputs = []
+        for seed in range(8):
+            output, similarity = welding_analyzer.simulate_weld(image, selected, np.random.default_rng(seed))
+            count = int((welding_analyzer.warm_pixel_mask(output) & selected).sum())
+            self.assertEqual(count, (reference_count * 9 + 5) // 10)
+            self.assertTrue(np.array_equal(output[~selected], image[~selected]))
+            self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(image[selected], output[selected]))
+            self.assertGreaterEqual(similarity, 85)
+            self.assertLessEqual(similarity, 95)
+            outputs.append(output)
+        self.assertFalse(np.array_equal(outputs[0], outputs[1]))
+
+    def test_warm_area_adjustment_handles_both_directions_and_rounding(self):
+        original = np.full((10, 10, 3), (30, 30, 200), dtype=np.uint8)
+        original[:5] = (220, 100, 0)
+        selected = np.ones((10, 10), dtype=bool)
+        for generated in (np.full_like(original, (220, 20, 20)),
+                          np.full_like(original, (30, 30, 200))):
+            output = welding_analyzer.adjust_weld_warm_area(
+                original, generated, selected, np.random.default_rng(42))
+            self.assertEqual(int(welding_analyzer.warm_pixel_mask(output).sum()), 45)
+        original[:] = (30, 30, 200)
+        original[0, :6] = (220, 20, 20)
+        output = welding_analyzer.adjust_weld_warm_area(
+            original, original, selected, np.random.default_rng(1))
+        self.assertEqual(int(welding_analyzer.warm_pixel_mask(output).sum()), 5)
+
+    def test_boundary_warm_color_keeps_area_and_similarity(self):
+        original = np.full((30, 30, 3), (70, 20, 20), dtype=np.uint8)
+        selected = np.ones((30, 30), dtype=bool)
+        output, similarity = welding_analyzer.simulate_weld(original, selected, np.random.default_rng(1))
+        self.assertEqual(int(welding_analyzer.warm_pixel_mask(output).sum()), 810)
+        self.assertGreaterEqual(similarity, 85)
+        self.assertLessEqual(similarity, 95)
+
+    def test_simulation_does_not_limit_background_warm_area(self):
+        uploaded = self.upload_tiff().get_json()
+        original = np.full((40, 40, 3), (220, 30, 20), dtype=np.uint8)
+        regions = [{'x': 5, 'y': 5, 'w': 10, 'h': 10},
+                   {'x': 20, 'y': 20, 'w': 10, 'h': 10}]
+        selected = np.zeros((40, 40), dtype=bool)
+        selected[5:15, 5:15] = True
+        selected[20:30, 20:30] = True
+        original[selected] = (20, 20, 200)
+        Image.fromarray(original).save(uploaded['filepath'])
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
+        self.assertEqual(self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+        }).status_code, 200)
+        response = self.client.post('/simulate', json={'layer': 'SP'})
+        self.assertEqual(response.status_code, 200)
+        with Image.open(response.get_json()['filepath']) as image:
+            output = np.asarray(image.convert('RGB'))
+        self.assertEqual(int(welding_analyzer.warm_pixel_mask(output)[selected].sum()), 0)
+        self.assertGreater(welding_analyzer.warm_pixel_mask(output)[~selected].mean(), 0.85)
+
+    def test_simulation_reports_failure_without_saving_image(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 5, 'y': 5, 'w': 10, 'h': 10},
+                   {'x': 20, 'y': 20, 'w': 10, 'h': 10}]
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
+        self.assertEqual(self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+        }).status_code, 200)
+        folder = welding_analyzer.app.config['UPLOAD_FOLDER']
+        before = set(os.listdir(folder))
+        with patch.object(welding_analyzer, 'generate_weld',
+                          side_effect=lambda original, selected, rng: (original.copy(), 100)):
+            with patch.object(welding_analyzer, 'adjust_weld_similarity',
+                              side_effect=lambda original, generated, selected: generated):
+                result = self.client.post('/simulate', json={'layer': 'SP'})
+        self.assertEqual(result.status_code, 400)
+        self.assertIn('無法同時縮小', result.get_json()['error'])
+        self.assertEqual(set(os.listdir(folder)), before)
+
+    def test_simulation_prioritizes_similarity_over_rule_one(self):
         uploaded = self.upload_tiff().get_json()
         regions = [{'x': 0, 'y': 0, 'w': 30, 'h': 30},
                    {'x': 10, 'y': 10, 'w': 30, 'h': 30}]
@@ -258,50 +341,13 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertFalse(measured.get_json()['condition_1'])
             self.assertAlmostEqual(data['weld_similarity'],
                                    welding_analyzer.rgb_similarity(original[selected], output[selected]))
+            self.assertGreaterEqual(data['weld_similarity'], 85)
             self.assertLessEqual(data['weld_similarity'], 95)
-            for mask in (selected, ~selected):
-                warm = welding_analyzer.warm_pixel_mask(output) & mask
-                components = welding_analyzer.connected_components(warm, diagonals=True)
-                self.assertLessEqual(max((len(c) for c in components), default=0), mask.sum() // 100)
-
-    def test_warm_component_limit_including_diagonal_connections(self):
-        image = np.full((100, 100, 3), (30, 30, 200), dtype=np.uint8)
-        region = np.zeros((100, 100), dtype=bool)
-        region[10:90, 10:90] = True
-        image[20:80, 20:80] = (220, 100, 0)
-        image[10, 10] = (220, 20, 20)
-        for seed in range(5):
-            output = welding_analyzer.limit_warm_components(image, region, np.random.default_rng(seed))
-            self.assertTrue(np.array_equal(output[~region], image[~region]))
-            self.assertTrue(np.array_equal(output[10, 10], image[10, 10]))
-            warm = welding_analyzer.warm_pixel_mask(output) & region
-            components = welding_analyzer.connected_components(warm, diagonals=True)
-            self.assertLessEqual(max(map(len, components), default=0), int(region.sum()) // 100)
-            self.assertGreater(warm.sum(), 0)
-
-        tiny = np.ones((3, 3), dtype=bool)
-        diagonal = np.zeros((3, 3, 3), dtype=np.uint8)
-        diagonal[0, 0] = diagonal[1, 1] = (255, 0, 0)
-        result = welding_analyzer.limit_warm_components(diagonal, tiny, np.random.default_rng(1))
-        self.assertFalse(welding_analyzer.warm_pixel_mask(result).any())
-
-    def test_components_at_exact_limit_are_preserved(self):
-        image = np.full((100, 100, 3), (30, 30, 200), dtype=np.uint8)
-        region = np.ones((100, 100), dtype=bool)
-        image[:10, :10] = (220, 100, 0)
-        self.assertTrue(np.array_equal(
-            image, welding_analyzer.limit_warm_components(image, region, np.random.default_rng(1))))
-        image[10, 10] = (220, 100, 0)
-        result = welding_analyzer.limit_warm_components(image, region, np.random.default_rng(1))
-        sizes = [len(c) for c in welding_analyzer.connected_components(
-            welding_analyzer.warm_pixel_mask(result), diagonals=True)]
-        self.assertLessEqual(max(sizes, default=0), 100)
-
-    def test_warm_classifier_includes_red_orange_and_not_other_colors(self):
-        pixels = np.array([(220, 10, 10), (220, 90, 0), (180, 0, 30),
-                           (220, 220, 0), (30, 30, 200), (128, 128, 128)], dtype=np.uint8)
-        self.assertEqual(welding_analyzer.warm_pixel_mask(pixels).tolist(),
-                         [True, True, True, False, False, False])
+            reference_warm = int((welding_analyzer.warm_pixel_mask(original) & selected).sum())
+            actual_warm = int((welding_analyzer.warm_pixel_mask(output) & selected).sum())
+            self.assertEqual(actual_warm, (reference_warm * 9 + 5) // 10)
+            if color != (100, 100, 100):
+                self.assertGreater((output[selected, 0] > 70).mean(), 0.85)
 
     def test_simulation_retains_sample_id_and_legacy_fallback(self):
         uploaded = self.upload_tiff().get_json()

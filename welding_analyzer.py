@@ -1123,49 +1123,27 @@ def warm_pixel_mask(pixels):
     return ((red >= 70) & (red > green) & (red > blue) & (chroma >= 50) &
             ((green >= blue) | (4 * (blue - green) <= chroma)))
 
-def limit_warm_components(image, region, rng=None):
-    rng = rng if rng is not None else np.random.default_rng()
-    limit = int(region.sum()) // 100
-    warm = warm_pixel_mask(image) & region
-    cuts = np.zeros(region.shape, dtype=bool)
-    side = math.isqrt(limit)
-    gap = max(2, (side + 4) // 5)
-    def split_lines(length):
-        lines = np.zeros(length, dtype=bool)
-        if side:
-            position = int(rng.integers(0, side + 1))
-            while position < length:
-                lines[position:position + gap] = True
-                position += gap + int(rng.integers(max(1, 3 * side // 4), side + 1))
-        return lines
-    y_lines, x_lines = (split_lines(region.shape[0]), split_lines(region.shape[1]))
-    for component in connected_components(warm, diagonals=True):
-        if len(component) <= limit:
-            continue
-        coords = np.asarray(component)
-        ys, xs = coords[:, 0], coords[:, 1]
-        if side:
-            split = y_lines[ys] | x_lines[xs]
-            ys, xs = ys[split], xs[split]
-        cuts[ys, xs] = True
-    if not cuts.any():
-        return image.copy()
-    output = image.copy()
-    ys, xs = np.nonzero(cuts)
-    pixels = image[ys, xs].astype(np.int16)
-    gray = np.rint(pixels.mean(axis=1)).astype(np.uint8)
-    replacement = np.repeat(gray[:, None], 3, axis=1)
-    best_distance = np.full(len(ys), np.iinfo(np.int16).max, dtype=np.int16)
-    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1),
-                   (-1, -1), (-1, 1), (1, -1), (1, 1)):
-        ny = np.clip(ys + dy, 0, image.shape[0] - 1)
-        nx = np.clip(xs + dx, 0, image.shape[1] - 1)
-        neighbor = image[ny, nx]
-        distance = np.abs(neighbor.astype(np.int16) - pixels).sum(axis=1)
-        valid = region[ny, nx] & ~warm[ny, nx] & (distance < best_distance)
-        replacement[valid] = neighbor[valid]
-        best_distance[valid] = distance[valid]
-    output[ys, xs] = replacement
+def adjust_weld_warm_area(original, generated, selected, rng):
+    reference_warm = selected & warm_pixel_mask(original)
+    current_warm = selected & warm_pixel_mask(generated)
+    target = (int(reference_warm.sum()) * 9 + 5) // 10
+    current_count = int(current_warm.sum())
+    output = generated.copy()
+    if current_count > target:
+        excess = current_count - target
+        newly_warm = np.flatnonzero(current_warm & ~reference_warm)
+        changed = rng.choice(newly_warm, min(excess, len(newly_warm)), replace=False)
+        output.reshape(-1, 3)[changed] = original.reshape(-1, 3)[changed]
+        excess -= len(changed)
+        if excess:
+            remaining = np.flatnonzero(current_warm & reference_warm)
+            changed = rng.choice(remaining, excess, replace=False)
+            pixels = output.reshape(-1, 3)
+            pixels[changed, 1] = pixels[changed, 0]
+    elif current_count < target:
+        candidates = np.flatnonzero(reference_warm & ~current_warm)
+        changed = rng.choice(candidates, target - current_count, replace=False)
+        output.reshape(-1, 3)[changed] = original.reshape(-1, 3)[changed]
     return output
 
 def generate_region(original, mask, is_weld, rng=None):
@@ -1242,8 +1220,53 @@ def generate_region(original, mask, is_weld, rng=None):
         raise ValueError(f'無法產生符合 {lower}～{upper}% RGB 近似度的區域')
     return generated, similarity
 
-def generate_weld(original, selected):
-    return generate_region(original, selected, True)
+def generate_weld(original, selected, rng=None):
+    return generate_region(original, selected, True, rng)
+
+def adjust_weld_similarity(original, generated, selected):
+    source = original[selected].astype(np.int16)
+    current = generated[selected].astype(np.int16)
+    if rgb_similarity(source, current) <= 95:
+        return generated
+    warm = warm_pixel_mask(current)
+    direction = np.where(source.mean(axis=1, keepdims=True) <= 127, 1, -1)
+    target_cost = 0.054 * source.size * 255
+    low, high = 0, 255
+    best = None
+    best_error = float('inf')
+    while low <= high:
+        shift = (low + high) // 2
+        pixels = np.clip(current + direction * shift, 0, 255)
+        invalid = warm_pixel_mask(pixels) != warm
+        alternate = np.clip(current[invalid] - direction[invalid] * shift, 0, 255)
+        invalid_alternate = warm_pixel_mask(alternate) != warm[invalid]
+        alternate[invalid_alternate] = current[invalid][invalid_alternate]
+        pixels[invalid] = alternate
+        cost = np.abs(pixels - source).sum()
+        if cost >= 0.05 * source.size * 255 and abs(cost - target_cost) < best_error:
+            best, best_error = pixels.copy(), abs(cost - target_cost)
+        if cost < target_cost:
+            low = shift + 1
+        else:
+            high = shift - 1
+    if best is None:
+        return generated
+    result = generated.copy()
+    result[selected] = best.astype(np.uint8)
+    return result
+
+def simulate_weld(original, selected, rng=None):
+    if not selected.any():
+        raise ValueError('焊接區域沒有像素')
+    rng = rng if rng is not None else np.random.default_rng()
+    for _ in range(12):
+        generated, _ = generate_weld(original, selected, rng)
+        generated = adjust_weld_warm_area(original, generated, selected, rng)
+        generated = adjust_weld_similarity(original, generated, selected)
+        similarity = rgb_similarity(original[selected], generated[selected])
+        if 85 <= similarity <= 95:
+            return generated, similarity
+    raise ValueError('無法同時縮小焊接區紅橘面積及維持 85～95% RGB 近似度')
 
 def generate_background(original, mask):
     return generate_region(original, mask, False)
@@ -1270,14 +1293,9 @@ def simulate():
         for region in regions:
             (x1, y1, x2, y2), selected = region_mask(region)
             selected_pixels[y1:y2, x1:x2] |= selected
-        generated, weld_similarity = generate_weld(original, selected_pixels)
+        generated, weld_similarity = simulate_weld(original, selected_pixels)
         background, background_similarity = generate_background(original, ~selected_pixels)
         generated[~selected_pixels] = background[~selected_pixels]
-        generated = limit_warm_components(generated, selected_pixels)
-        generated = limit_warm_components(generated, ~selected_pixels)
-        weld_similarity = rgb_similarity(original[selected_pixels], generated[selected_pixels])
-        if (~selected_pixels).any():
-            background_similarity = rgb_similarity(original[~selected_pixels], generated[~selected_pixels])
         similarity = rgb_similarity(original, generated)
         simulated_rate = int(np.random.default_rng().integers(8800, 9801)) / 100
         filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
@@ -1337,11 +1355,8 @@ def simulation_details(filename):
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬圖面載入失敗: {e}"}), 400
 
-def connected_components(mask, diagonals=False):
+def connected_components(mask):
     visited = np.zeros_like(mask, dtype=bool)
-    offsets = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-    if diagonals:
-        offsets += [(-1, -1), (-1, 1), (1, -1), (1, 1)]
     for y in range(mask.shape[0]):
         for x in range(mask.shape[1]):
             if mask[y, x] and not visited[y, x]:
@@ -1351,8 +1366,7 @@ def connected_components(mask, diagonals=False):
                 while stack:
                     cy, cx = stack.pop()
                     coords.append((cy, cx))
-                    for dy, dx in offsets:
-                        ny, nx = cy + dy, cx + dx
+                    for ny, nx in ((cy+1, cx), (cy-1, cx), (cy, cx+1), (cy, cx-1)):
                         if 0 <= ny < mask.shape[0] and 0 <= nx < mask.shape[1] and mask[ny, nx] and not visited[ny, nx]:
                             visited[ny, nx] = True
                             stack.append((ny, nx))
