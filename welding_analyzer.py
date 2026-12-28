@@ -1115,8 +1115,15 @@ def orange_pixels(pixels):
     rgb = pixels.astype(np.int16)
     red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     chroma = red - blue
-    return ((red >= 140) & (red > green) & (green > blue) & (chroma >= 70) &
+    return ((red >= 70) & (red > green) & (green > blue) & (chroma >= 50) &
             (4 * (green - blue) >= chroma) & (20 * (green - blue) <= 19 * chroma))
+
+def red_pixels(pixels):
+    rgb = pixels.astype(np.int16)
+    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    chroma = red - np.minimum(green, blue)
+    return ((red >= 70) & (red > green) & (red > blue) & (chroma >= 50) &
+            (4 * np.abs(green - blue) <= chroma))
 
 def generate_region(original, mask, is_weld, rng=None):
     if not mask.any():
@@ -1143,8 +1150,10 @@ def generate_region(original, mask, is_weld, rng=None):
     score = field[ys, xs, 2]
     eligible = np.any(warp_difference != 0, axis=1)
     original_orange = orange_pixels(source) if is_weld else None
+    original_red = red_pixels(source) if is_weld else None
     if is_weld:
         eligible &= original_orange | ~orange_pixels(warped)
+        eligible &= original_red | ~red_pixels(warped)
     lo, hi = -1, 255
     while hi - lo > 1:
         threshold = (lo + hi) // 2
@@ -1161,11 +1170,16 @@ def generate_region(original, mask, is_weld, rng=None):
     if is_weld:
         lighten = remaining.mean(axis=1, keepdims=True) <= 127
         red, green, blue = remaining[:, 0], remaining[:, 1], remaining[:, 2]
-        near_orange = ((red > green) & (green > blue) &
+        near_orange = ((red > green) & (green > blue) & (red - blue >= 50) &
                        (5 * (green - blue) >= red - blue))
-        lighten &= ~near_orange[:, None]
+        chroma = red - np.minimum(green, blue)
+        near_red = ((red > green) & (red > blue) & (chroma >= 50) &
+                    (4 * np.abs(green - blue) <= chroma))
+        lighten &= ~(near_orange | near_red)[:, None]
         texture = np.where(lighten, 255 - remaining, -remaining)
+        alternate_texture = np.where(lighten, -remaining, 255 - remaining)
         remaining_orange = original_orange[~chosen]
+        remaining_red = original_red[~chosen]
     else:
         minimum = 110 + score[:, None].astype(np.int16) // 16
         texture = minimum[~chosen] * np.where(remaining <= 127, 1, -1)
@@ -1178,7 +1192,26 @@ def generate_region(original, mask, is_weld, rng=None):
         delta = np.rint(texture * factor).astype(np.int16)
         if is_weld:
             new_orange = ~remaining_orange & orange_pixels(remaining + delta)
-            delta[new_orange] = 0
+            new_red = ~remaining_red & red_pixels(remaining + delta)
+            blocked = new_orange | new_red
+            # Correct rounding at hue boundaries before trying the opposite brightness direction.
+            for adjustment in (-1, 1, -2, 2):
+                if not blocked.any():
+                    break
+                candidate = remaining[blocked] + delta[blocked]
+                candidate[:, 1] += adjustment
+                valid = ((candidate[:, 1] >= 0) & (candidate[:, 1] <= 255) &
+                         (remaining_orange[blocked] | ~orange_pixels(candidate)) &
+                         (remaining_red[blocked] | ~red_pixels(candidate)))
+                indices = np.flatnonzero(blocked)[valid]
+                delta[indices, 1] += adjustment
+                blocked[indices] = False
+            if blocked.any():
+                alternate = np.rint(alternate_texture[blocked] * factor).astype(np.int16)
+                invalid = ((~remaining_orange[blocked] & orange_pixels(remaining[blocked] + alternate)) |
+                           (~remaining_red[blocked] & red_pixels(remaining[blocked] + alternate)))
+                alternate[invalid] = 0
+                delta[blocked] = alternate
         cost = warp_cost + np.abs(delta).sum()
         if abs(cost - budget) < best_error:
             best_error = abs(cost - budget)
