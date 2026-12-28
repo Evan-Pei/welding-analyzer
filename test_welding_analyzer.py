@@ -90,8 +90,8 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(details.get_json()['regions'], regions)
         self.assertEqual(details.get_json()['filepath'], simulated.get_json()['filepath'])
         self.assertEqual(details.get_json()['similarity'], simulated.get_json()['similarity'])
-        self.assertGreaterEqual(details.get_json()['weld_similarity'], 90)
-        self.assertLessEqual(details.get_json()['weld_similarity'], 99)
+        self.assertGreaterEqual(details.get_json()['weld_similarity'], 85)
+        self.assertLessEqual(details.get_json()['weld_similarity'], 95)
         self.assertGreaterEqual(details.get_json()['background_similarity'], 70)
         self.assertLessEqual(details.get_json()['background_similarity'], 90)
         with Image.open(uploaded['filepath']) as source:
@@ -167,7 +167,7 @@ class ImageWorkflowTests(unittest.TestCase):
             selected[y1:y2, x1:x2] |= mask
         original = np.full((40, 40, 3), 100, dtype=np.uint8)
         for mask, key, low, high in [
-                (selected, 'weld_similarity', 90, 99),
+                (selected, 'weld_similarity', 85, 95),
                 (~selected, 'background_similarity', 70, 90)]:
             similarity = welding_analyzer.rgb_similarity(original[mask], generated[mask])
             self.assertAlmostEqual(similarity, simulated.get_json()[key])
@@ -203,8 +203,8 @@ class ImageWorkflowTests(unittest.TestCase):
             measured = 100 * (1 - np.abs(
                 original[selected].astype(float) - generated[selected].astype(float)).mean() / 255)
             self.assertAlmostEqual(similarity, measured)
-            self.assertGreaterEqual(measured, 90)
-            self.assertLessEqual(measured, 99)
+            self.assertGreaterEqual(measured, 94)
+            self.assertLessEqual(measured, 95)
             self.assertTrue(np.array_equal(original[~selected], generated[~selected]))
 
     def test_simulation_randomizes_shapes_in_both_regions(self):
@@ -214,7 +214,7 @@ class ImageWorkflowTests(unittest.TestCase):
         original[35:85, 100:145] = (25, 210, 25)
         selected = np.zeros(original.shape[:2], dtype=bool)
         selected[10:110, 5:75] = True
-        for mask, is_weld, bounds in ((selected, True, (90, 99)), (~selected, False, (70, 90))):
+        for mask, is_weld, bounds in ((selected, True, (85, 95)), (~selected, False, (70, 90))):
             output, similarity = welding_analyzer.generate_region(
                 original, mask, is_weld, np.random.default_rng(42))
             second, _ = welding_analyzer.generate_region(
@@ -222,12 +222,24 @@ class ImageWorkflowTests(unittest.TestCase):
             difference = np.abs(output.astype(int) - original.astype(int))
             self.assertGreater(np.count_nonzero((difference.max(axis=2) > 64) & mask), 100)
             changed_shape = (np.argmax(original, axis=2) != np.argmax(output, axis=2)) & mask
-            self.assertGreater(np.count_nonzero(changed_shape), 100)
+            self.assertGreater(np.count_nonzero(changed_shape), 500 if is_weld else 1250)
             self.assertFalse(np.array_equal(output[mask], second[mask]))
             self.assertTrue(np.array_equal(output[~mask], original[~mask]))
             self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(original[mask], output[mask]))
             self.assertGreaterEqual(similarity, bounds[0])
             self.assertLessEqual(similarity, bounds[1])
+
+    def test_weld_similarity_with_small_images_and_extreme_colors(self):
+        for size in (1, 2, 7):
+            for value in (0, 127, 128, 255):
+                original = np.full((size, size, 3), value, dtype=np.uint8)
+                mask = np.ones((size, size), dtype=bool)
+                for seed in range(5):
+                    generated, similarity = welding_analyzer.generate_region(
+                        original, mask, True, np.random.default_rng(seed))
+                    self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(original, generated))
+                    self.assertGreaterEqual(similarity, 85)
+                    self.assertLessEqual(similarity, 95)
 
     def test_background_with_no_unselected_pixels(self):
         original = np.zeros((10, 10, 3), dtype=np.uint8)

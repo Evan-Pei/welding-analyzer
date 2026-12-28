@@ -1017,7 +1017,7 @@ def generate_region(original, mask, is_weld, rng=None):
     noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
     field = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
     ys, xs = np.nonzero(mask)
-    max_shift = max(2, min(40, round(max(height, width) * 0.08)))
+    max_shift = max(2, min(80, round(max(height, width) * 0.16)))
     dx = np.rint((field[ys, xs, 0].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
     dy = np.rint((field[ys, xs, 1].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
     source_x = np.clip(xs + dx, 0, width - 1)
@@ -1028,7 +1028,7 @@ def generate_region(original, mask, is_weld, rng=None):
     source = original[ys, xs].astype(np.int16)
     warped = original[source_y, source_x].astype(np.int16)
     warp_difference = warped - source
-    target = rng.uniform(0.05, 0.09) if is_weld else rng.uniform(0.16, 0.25)
+    target = rng.uniform(0.052, 0.058) if is_weld else rng.uniform(0.16, 0.25)
     budget = target * 255 * source.size
     score = field[ys, xs, 2]
     eligible = np.any(warp_difference != 0, axis=1)
@@ -1036,8 +1036,8 @@ def generate_region(original, mask, is_weld, rng=None):
     while hi - lo > 1:
         threshold = (lo + hi) // 2
         chosen = eligible & (score > threshold)
-        if (chosen.sum() <= len(source) * 0.35 and
-                np.abs(warp_difference[chosen]).sum() <= budget * 0.45):
+        if (chosen.sum() <= len(source) * (0.55 if is_weld else 0.40) and
+                np.abs(warp_difference[chosen]).sum() <= budget * 0.80):
             hi = threshold
         else:
             lo = threshold
@@ -1060,7 +1060,7 @@ def generate_region(original, mask, is_weld, rng=None):
     generated = original.copy()
     generated[ys, xs] = np.clip(source + difference, 0, 255).astype(np.uint8)
     similarity = rgb_similarity(original[mask], generated[mask])
-    lower, upper = (90, 99) if is_weld else (70, 90)
+    lower, upper = (85, 95) if is_weld else (70, 90)
     if not lower <= similarity <= upper:
         raise ValueError(f'無法產生符合 {lower}～{upper}% RGB 近似度的區域')
     return generated, similarity
