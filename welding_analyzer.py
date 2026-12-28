@@ -1116,6 +1116,58 @@ def blue_pixel_mask(pixels):
     red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
     return (blue > 100) & (blue > red + 40) & (blue > green + 40)
 
+def warm_pixel_mask(pixels):
+    rgb = pixels.astype(np.int16)
+    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    chroma = red - np.minimum(green, blue)
+    return ((red >= 70) & (red > green) & (red > blue) & (chroma >= 50) &
+            ((green >= blue) | (4 * (blue - green) <= chroma)))
+
+def limit_warm_components(image, region, rng=None):
+    rng = rng if rng is not None else np.random.default_rng()
+    limit = int(region.sum()) // 100
+    warm = warm_pixel_mask(image) & region
+    cuts = np.zeros(region.shape, dtype=bool)
+    side = math.isqrt(limit)
+    gap = max(2, (side + 4) // 5)
+    def split_lines(length):
+        lines = np.zeros(length, dtype=bool)
+        if side:
+            position = int(rng.integers(0, side + 1))
+            while position < length:
+                lines[position:position + gap] = True
+                position += gap + int(rng.integers(max(1, 3 * side // 4), side + 1))
+        return lines
+    y_lines, x_lines = (split_lines(region.shape[0]), split_lines(region.shape[1]))
+    for component in connected_components(warm, diagonals=True):
+        if len(component) <= limit:
+            continue
+        coords = np.asarray(component)
+        ys, xs = coords[:, 0], coords[:, 1]
+        if side:
+            split = y_lines[ys] | x_lines[xs]
+            ys, xs = ys[split], xs[split]
+        cuts[ys, xs] = True
+    if not cuts.any():
+        return image.copy()
+    output = image.copy()
+    ys, xs = np.nonzero(cuts)
+    pixels = image[ys, xs].astype(np.int16)
+    gray = np.rint(pixels.mean(axis=1)).astype(np.uint8)
+    replacement = np.repeat(gray[:, None], 3, axis=1)
+    best_distance = np.full(len(ys), np.iinfo(np.int16).max, dtype=np.int16)
+    for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1),
+                   (-1, -1), (-1, 1), (1, -1), (1, 1)):
+        ny = np.clip(ys + dy, 0, image.shape[0] - 1)
+        nx = np.clip(xs + dx, 0, image.shape[1] - 1)
+        neighbor = image[ny, nx]
+        distance = np.abs(neighbor.astype(np.int16) - pixels).sum(axis=1)
+        valid = region[ny, nx] & ~warm[ny, nx] & (distance < best_distance)
+        replacement[valid] = neighbor[valid]
+        best_distance[valid] = distance[valid]
+    output[ys, xs] = replacement
+    return output
+
 def generate_region(original, mask, is_weld, rng=None):
     if not mask.any():
         return original.copy(), None
@@ -1221,6 +1273,11 @@ def simulate():
         generated, weld_similarity = generate_weld(original, selected_pixels)
         background, background_similarity = generate_background(original, ~selected_pixels)
         generated[~selected_pixels] = background[~selected_pixels]
+        generated = limit_warm_components(generated, selected_pixels)
+        generated = limit_warm_components(generated, ~selected_pixels)
+        weld_similarity = rgb_similarity(original[selected_pixels], generated[selected_pixels])
+        if (~selected_pixels).any():
+            background_similarity = rgb_similarity(original[~selected_pixels], generated[~selected_pixels])
         similarity = rgb_similarity(original, generated)
         simulated_rate = int(np.random.default_rng().integers(8800, 9801)) / 100
         filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
@@ -1280,8 +1337,11 @@ def simulation_details(filename):
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬圖面載入失敗: {e}"}), 400
 
-def connected_components(mask):
+def connected_components(mask, diagonals=False):
     visited = np.zeros_like(mask, dtype=bool)
+    offsets = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+    if diagonals:
+        offsets += [(-1, -1), (-1, 1), (1, -1), (1, 1)]
     for y in range(mask.shape[0]):
         for x in range(mask.shape[1]):
             if mask[y, x] and not visited[y, x]:
@@ -1291,7 +1351,8 @@ def connected_components(mask):
                 while stack:
                     cy, cx = stack.pop()
                     coords.append((cy, cx))
-                    for ny, nx in ((cy+1, cx), (cy-1, cx), (cy, cx+1), (cy, cx-1)):
+                    for dy, dx in offsets:
+                        ny, nx = cy + dy, cx + dx
                         if 0 <= ny < mask.shape[0] and 0 <= nx < mask.shape[1] and mask[ny, nx] and not visited[ny, nx]:
                             visited[ny, nx] = True
                             stack.append((ny, nx))

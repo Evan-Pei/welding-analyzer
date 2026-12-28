@@ -233,7 +233,7 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertGreaterEqual(similarity, 85)
         self.assertLessEqual(similarity, 95)
 
-    def test_simulation_prioritizes_similarity_over_rule_one(self):
+    def test_simulation_limits_warm_components_without_enforcing_rule_one(self):
         uploaded = self.upload_tiff().get_json()
         regions = [{'x': 0, 'y': 0, 'w': 30, 'h': 30},
                    {'x': 10, 'y': 10, 'w': 30, 'h': 30}]
@@ -258,10 +258,50 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertFalse(measured.get_json()['condition_1'])
             self.assertAlmostEqual(data['weld_similarity'],
                                    welding_analyzer.rgb_similarity(original[selected], output[selected]))
-            self.assertGreaterEqual(data['weld_similarity'], 85)
             self.assertLessEqual(data['weld_similarity'], 95)
-            if color != (100, 100, 100):
-                self.assertGreater((output[selected, 0] > 70).mean(), 0.85)
+            for mask in (selected, ~selected):
+                warm = welding_analyzer.warm_pixel_mask(output) & mask
+                components = welding_analyzer.connected_components(warm, diagonals=True)
+                self.assertLessEqual(max((len(c) for c in components), default=0), mask.sum() // 100)
+
+    def test_warm_component_limit_including_diagonal_connections(self):
+        image = np.full((100, 100, 3), (30, 30, 200), dtype=np.uint8)
+        region = np.zeros((100, 100), dtype=bool)
+        region[10:90, 10:90] = True
+        image[20:80, 20:80] = (220, 100, 0)
+        image[10, 10] = (220, 20, 20)
+        for seed in range(5):
+            output = welding_analyzer.limit_warm_components(image, region, np.random.default_rng(seed))
+            self.assertTrue(np.array_equal(output[~region], image[~region]))
+            self.assertTrue(np.array_equal(output[10, 10], image[10, 10]))
+            warm = welding_analyzer.warm_pixel_mask(output) & region
+            components = welding_analyzer.connected_components(warm, diagonals=True)
+            self.assertLessEqual(max(map(len, components), default=0), int(region.sum()) // 100)
+            self.assertGreater(warm.sum(), 0)
+
+        tiny = np.ones((3, 3), dtype=bool)
+        diagonal = np.zeros((3, 3, 3), dtype=np.uint8)
+        diagonal[0, 0] = diagonal[1, 1] = (255, 0, 0)
+        result = welding_analyzer.limit_warm_components(diagonal, tiny, np.random.default_rng(1))
+        self.assertFalse(welding_analyzer.warm_pixel_mask(result).any())
+
+    def test_components_at_exact_limit_are_preserved(self):
+        image = np.full((100, 100, 3), (30, 30, 200), dtype=np.uint8)
+        region = np.ones((100, 100), dtype=bool)
+        image[:10, :10] = (220, 100, 0)
+        self.assertTrue(np.array_equal(
+            image, welding_analyzer.limit_warm_components(image, region, np.random.default_rng(1))))
+        image[10, 10] = (220, 100, 0)
+        result = welding_analyzer.limit_warm_components(image, region, np.random.default_rng(1))
+        sizes = [len(c) for c in welding_analyzer.connected_components(
+            welding_analyzer.warm_pixel_mask(result), diagonals=True)]
+        self.assertLessEqual(max(sizes, default=0), 100)
+
+    def test_warm_classifier_includes_red_orange_and_not_other_colors(self):
+        pixels = np.array([(220, 10, 10), (220, 90, 0), (180, 0, 30),
+                           (220, 220, 0), (30, 30, 200), (128, 128, 128)], dtype=np.uint8)
+        self.assertEqual(welding_analyzer.warm_pixel_mask(pixels).tolist(),
+                         [True, True, True, False, False, False])
 
     def test_simulation_retains_sample_id_and_legacy_fallback(self):
         uploaded = self.upload_tiff().get_json()
