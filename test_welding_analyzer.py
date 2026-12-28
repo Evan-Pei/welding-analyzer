@@ -201,6 +201,63 @@ class ImageWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '焊接區域太小'):
             welding_analyzer.generate_similar_image(original, selected)
 
+    def test_analysis_save_reload_and_reference_snapshot(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [
+            {'x': 5, 'y': 5, 'w': 10, 'h': 10},
+            {'x': 20, 'y': 20, 'w': 10, 'h': 10}
+        ]
+        original = self.client.post('/analyze', json={
+            'filepath': uploaded['filepath'], 'regions': regions
+        }).get_json()
+        edited = dict(original, normal_percentage=92.5, condition_1=True,
+                      condition_2=True, condition_2_details='寬度 12 px',
+                      condition_3=False, condition_3_details='距邊 0.3 mm')
+        saved = self.client.post('/analysis-data', json={
+            'filepath': uploaded['filepath'],
+            'analysis': {'original': original, 'edited': edited, 'regions': regions}
+        })
+        self.assertEqual(saved.status_code, 200)
+        again = self.upload_tiff().get_json()
+        self.assertEqual(uploaded['filepath'], again['filepath'])
+        loaded = self.client.get('/analysis-data', query_string={'filepath': again['filepath']})
+        self.assertEqual(loaded.get_json()['analysis']['edited'], edited)
+        self.assertEqual(loaded.get_json()['analysis']['original'], original)
+        created = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+        })
+        self.assertEqual(created.status_code, 200)
+        edited['normal_percentage'] = 1
+        self.client.post('/analysis-data', json={
+            'filepath': uploaded['filepath'],
+            'analysis': {'original': original, 'edited': edited, 'regions': regions}
+        })
+        reference = self.client.get('/reference/SP').get_json()['analysis']
+        self.assertEqual(reference['edited']['normal_percentage'], 92.5)
+        self.assertEqual(reference['edited']['condition_3_details'], '距邊 0.3 mm')
+        self.assertEqual(reference['original'], original)
+        changed_regions = [dict(regions[0], w=11), regions[1]]
+        rejected = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': changed_regions
+        })
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(self.client.get('/reference/SP').get_json()['analysis'], reference)
+
+    def test_invalid_manual_results_do_not_save(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 5, 'y': 5, 'w': 10, 'h': 10}] * 2
+        original = self.client.post('/analyze', json={
+            'filepath': uploaded['filepath'], 'regions': regions
+        }).get_json()
+        edited = dict(original, normal_percentage=101)
+        response = self.client.post('/analysis-data', json={
+            'filepath': uploaded['filepath'],
+            'analysis': {'original': original, 'edited': edited, 'regions': regions}
+        })
+        self.assertEqual(response.status_code, 400)
+        loaded = self.client.get('/analysis-data', query_string={'filepath': uploaded['filepath']})
+        self.assertIsNone(loaded.get_json()['analysis'])
+
 
 if __name__ == '__main__':
     unittest.main()

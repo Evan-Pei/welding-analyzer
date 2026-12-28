@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 import io
+import hashlib
 import json
 import math
 import os
+import tempfile
 import traceback
 import uuid
 
@@ -148,6 +150,8 @@ def index():
             
             .result-label { font-weight: bold; color: #333; }
             .result-value { color: #666; margin-top: 3px; font-size: 12px; }
+            .result-item input, .result-item textarea, .result-item select { width: 100%; margin-top: 4px; padding: 5px; }
+            .result-item textarea { min-height: 55px; resize: vertical; }
             .pass { color: #2e7d32; }
             .fail { color: #c62828; }
         </style>
@@ -166,6 +170,7 @@ def index():
                 <button onclick="uploadImage()">上傳圖片</button>
                 <button onclick="createReference()" id="referenceBtn" disabled>建立參考圖面</button>
                 <button onclick="simulateImage()" id="simulateBtn" disabled>模擬出圖</button>
+                <button onclick="showReferenceResults()" id="viewReferenceBtn">查看參考資料</button>
                 <button onclick="analyzeImage()" id="analyzeBtn" disabled>分析</button>
             </div>
             <div class="content">
@@ -193,6 +198,8 @@ def index():
             let regions = [];
             let drag = null;
             let displayScale = 1;
+            let currentAnalysis = null;
+            let analysisDirty = false;
             const viewport = document.getElementById('viewport');
             const params = new URLSearchParams(window.location.search);
             const simulationFile = params.get('simulation');
@@ -201,7 +208,7 @@ def index():
             if (simulationFile) {
                 document.title = '模擬圖面分析';
                 document.getElementById('sampleIdDisplay').textContent = '模擬圖面';
-                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'simulateBtn']) {
+                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'simulateBtn', 'viewReferenceBtn']) {
                     document.getElementById(id).disabled = true;
                 }
                 document.querySelector('button[onclick="uploadImage()"]').disabled = true;
@@ -220,7 +227,7 @@ def index():
                             document.getElementById('analyzeBtn').disabled = false;
                             document.getElementById('sampleIdDisplay').textContent =
                                 '模擬圖面｜RGB 近似度: ' + d.similarity.toFixed(2) + '%';
-                            document.getElementById('results').textContent = '模擬圖面已載入，可獨立縮放、調整區域及分析';
+                            loadSavedAnalysis('模擬圖面已載入，可獨立縮放、調整區域及分析');
                         };
                         image.onerror = () => {
                             document.getElementById('results').textContent = '模擬圖面載入失敗';
@@ -256,6 +263,7 @@ def index():
             }
             
             function uploadImage() {
+                if (analysisDirty && !confirm('目前修改尚未存檔，確定要上傳其他圖片？')) return;
                 const file = document.getElementById('fileInput').files[0];
                 if (!file) { alert('請選擇圖片'); return; }
                 
@@ -276,12 +284,14 @@ def index():
                         imgObj.crossOrigin = 'anonymous';
                         imgObj.onload = () => {
                             img = imgObj;
+                            currentAnalysis = null;
+                            analysisDirty = false;
                             setupCanvas();
                             drawCanvas();
                             saveRects();
                             document.getElementById('analyzeBtn').disabled = false;
                             document.getElementById('referenceBtn').disabled = false;
-                            document.getElementById('results').innerHTML = '已加載圖片，調整兩個選取區域後點擊分析';
+                            loadSavedAnalysis('已加載圖片，調整兩個選取區域後點擊分析');
                         };
                         imgObj.onerror = () => alert('圖片載入失敗，請確認檔案格式正確');
                         imgObj.src = d.preview_url;
@@ -311,6 +321,10 @@ def index():
                     alert('請先上傳圖片');
                     return;
                 }
+                if (analysisDirty) {
+                    alert('分析結果已修改，請先存檔再建立參考圖面');
+                    return;
+                }
                 fetch('/reference', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
@@ -326,9 +340,29 @@ def index():
                 }))
                 .then(() => {
                     document.getElementById('simulateBtn').disabled = false;
-                    document.getElementById('results').textContent = '參考圖面已建立，可按「模擬出圖」產生隨機圖面';
+                    alert('參考圖面已建立；若此圖有已存檔的分析資料，也已一併保存');
                 })
                 .catch(e => alert(e.message));
+            }
+
+            function showReferenceResults() {
+                const layer = document.getElementById('layerSelect').value;
+                fetch(`/reference/${layer}`)
+                    .then(r => r.json().then(d => {
+                        if (!r.ok) throw new Error(d.error || '參考資料讀取失敗');
+                        return d;
+                    }))
+                    .then(d => {
+                        if (!d.exists) { alert('此層別尚未建立參考圖面'); return; }
+                        if (!d.analysis) { alert('此參考圖面沒有已存檔的分析資料'); return; }
+                        const a = d.analysis;
+                        alert('參考圖面已存資料（人工編輯，非自動判定）\\n' +
+                            `Rule 1: ${a.edited.normal_percentage}% ${a.edited.condition_1 ? 'PASS' : 'FAIL'}\\n` +
+                            `Rule 2: ${a.edited.condition_2 ? 'PASS' : 'FAIL'} ${a.edited.condition_2_details}\\n` +
+                            `Rule 3: ${a.edited.condition_3 ? 'PASS' : 'FAIL'} ${a.edited.condition_3_details}\\n\\n` +
+                            '原始分析結果：\\n' + JSON.stringify(a.original, null, 2));
+                    })
+                    .catch(e => alert(e.message));
             }
 
             function simulateImage() {
@@ -506,6 +540,9 @@ def index():
                     alert('請先上傳圖片');
                     return;
                 }
+                if (analysisDirty && !confirm('目前修改尚未存檔，重新分析會捨棄修改。繼續？')) return;
+                const analyzedRegions = JSON.parse(JSON.stringify(getImageRegions()));
+                const analyzedFile = filepath;
                 
                 document.getElementById('results').innerHTML = '分析中...';
                 
@@ -514,33 +551,127 @@ def index():
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
                         filepath: filepath,
-                        regions: getImageRegions()
+                        regions: analyzedRegions
                     })
                 })
                 .then(r => r.json())
                 .then(d => {
                     const resultsDiv = document.getElementById('results');
+                    if (filepath !== analyzedFile) return;
                     if (d.error) {
-                        resultsDiv.innerHTML = `<div class="result-item fail"><div class="result-label fail">❌ 錯誤</div><div class="result-value">${d.error}</div></div>`;
+                        resultsDiv.textContent = '分析錯誤: ' + d.error;
                         return;
                     }
-                    resultsDiv.innerHTML = `
-                        <div class="result-item ${d.condition_1 ? 'pass' : 'fail'}">
-                            <div class="result-label">Rule 1: Brazing rate>85%</div>
-                            <div class="result-value">${d.normal_percentage}% ${d.condition_1 ? '<span class="pass">✓ PASS</span>' : '<span class="fail">✗ FAIL</span>'}</div>
-                        </div>
-                        <div class="result-item ${d.condition_2 ? 'pass' : 'fail'}">
-                            <div class="result-label">Rule 2: Defect width<20% of brazing width</div>
-                            <div class="result-value">${d.condition_2 ? '<span class="pass">✓ PASS</span>' : '<span class="fail">✗ FAIL</span>'}<br/>${d.condition_2_details}</div>
-                        </div>
-                        <div class="result-item ${d.condition_3 ? 'pass' : 'fail'}">
-                            <div class="result-label">Rule 3: For defect>0.4mm in diameter, distance>1mm to outer boundary</div>
-                            <div class="result-value">${d.condition_3 ? '<span class="pass">✓ PASS</span>' : '<span class="fail">✗ FAIL</span>'}<br/>${d.condition_3_details}</div>
-                        </div>
-                    `;
+                    currentAnalysis = {original: d, edited: {...d}, regions: analyzedRegions};
+                    analysisDirty = true;
+                    renderAnalysis('分析完成，請確認或編輯後按「存檔」');
                 })
                 .catch(e => {
-                    document.getElementById('results').innerHTML = `<div class="result-item fail"><div class="result-label fail">❌ 分析失敗</div><div class="result-value">${e.message}</div></div>`;
+                    document.getElementById('results').textContent = '分析失敗: ' + e.message;
+                });
+            }
+
+            function renderAnalysis(message) {
+                const results = document.getElementById('results');
+                results.innerHTML = `
+                    <p id="analysisMessage"></p>
+                    <div class="result-item">
+                        <div class="result-label">Rule 1: 焊接率 &gt; 85%</div>
+                        <label>焊接率 (%) <input id="resultPercentage" type="number" min="0" max="100" step="any"></label>
+                        <label>判定 <select id="resultCondition1"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
+                    </div>
+                    <div class="result-item">
+                        <div class="result-label">Rule 2: 缺陷寬度 &lt; 焊接寬度的 20%</div>
+                        <label>數值與說明 <textarea id="resultDetails2" maxlength="2000"></textarea></label>
+                        <label>判定 <select id="resultCondition2"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
+                    </div>
+                    <div class="result-item">
+                        <div class="result-label">Rule 3: 缺陷尺寸及距外邊界距離</div>
+                        <label>數值與說明 <textarea id="resultDetails3" maxlength="2000"></textarea></label>
+                        <label>判定 <select id="resultCondition3"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
+                    </div>
+                    <button id="saveAnalysisBtn" onclick="saveAnalysis()">存檔分析結果</button>
+                    <p><strong>人工編輯資料不代表自動判定結果，不會重新計算；原始分析結果一併保留。</strong></p>
+                    <details><summary>查看原始分析結果</summary><pre id="originalAnalysis"></pre></details>`;
+                document.getElementById('analysisMessage').textContent = message;
+                const edited = currentAnalysis.edited;
+                document.getElementById('resultPercentage').value = edited.normal_percentage;
+                document.getElementById('resultDetails2').value = edited.condition_2_details;
+                document.getElementById('resultDetails3').value = edited.condition_3_details;
+                for (let i = 1; i <= 3; i++) {
+                    document.getElementById('resultCondition' + i).value = String(edited['condition_' + i]);
+                }
+                document.getElementById('originalAnalysis').textContent = JSON.stringify(currentAnalysis.original, null, 2);
+                results.querySelectorAll('input,textarea,select').forEach(element => {
+                    element.addEventListener('input', () => {
+                        analysisDirty = true;
+                        document.getElementById('analysisMessage').textContent = '已修改，尚未存檔';
+                    });
+                    element.addEventListener('change', () => { analysisDirty = true; });
+                });
+            }
+
+            function loadSavedAnalysis(message) {
+                currentAnalysis = null;
+                analysisDirty = false;
+                const loadedFile = filepath;
+                fetch('/analysis-data?filepath=' + encodeURIComponent(loadedFile))
+                    .then(r => r.json().then(d => {
+                        if (!r.ok) throw new Error(d.error || '讀取分析資料失敗');
+                        return d;
+                    }))
+                    .then(d => {
+                        if (filepath !== loadedFile) return;
+                        if (d.analysis) {
+                            currentAnalysis = d.analysis;
+                            setupCanvas(d.analysis.regions);
+                            renderAnalysis('已載入此圖先前存檔的分析資料及選取區域');
+                        } else document.getElementById('results').textContent = message;
+                    })
+                    .catch(e => {
+                        if (filepath === loadedFile) document.getElementById('results').textContent = '讀取分析資料失敗: ' + e.message;
+                    });
+            }
+
+            function saveAnalysis() {
+                const percentageInput = document.getElementById('resultPercentage');
+                if (!percentageInput.value || !percentageInput.checkValidity()) {
+                    alert('請輸入 0 到 100 之間的焊接率');
+                    return;
+                }
+                if (JSON.stringify(currentAnalysis.regions) !== JSON.stringify(getImageRegions())) {
+                    alert('選取區域已變更，請先重新分析再存檔');
+                    return;
+                }
+                const edited = {
+                    normal_percentage: Number(percentageInput.value),
+                    condition_1: document.getElementById('resultCondition1').value === 'true',
+                    condition_2: document.getElementById('resultCondition2').value === 'true',
+                    condition_3: document.getElementById('resultCondition3').value === 'true',
+                    condition_2_details: document.getElementById('resultDetails2').value,
+                    condition_3_details: document.getElementById('resultDetails3').value
+                };
+                const record = {...currentAnalysis, edited};
+                const savedFile = filepath;
+                const fields = document.querySelectorAll('#results input, #results textarea, #results select, #saveAnalysisBtn');
+                fields.forEach(element => { element.disabled = true; });
+                fetch('/analysis-data', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({filepath: savedFile, analysis: record})
+                })
+                .then(r => r.json().then(d => {
+                    if (!r.ok) throw new Error(d.error || '存檔失敗');
+                    return d;
+                }))
+                .then(d => {
+                    if (filepath !== savedFile) return;
+                    currentAnalysis = d.analysis;
+                    analysisDirty = false;
+                    renderAnalysis('分析資料已存檔；人工判定不會自動重新計算');
+                })
+                .catch(e => {
+                    fields.forEach(element => { element.disabled = false; });
+                    alert(e.message);
                 });
             }
         </script>
@@ -582,11 +713,90 @@ def upload():
     if not file or not allowed_file(file.filename):
         return jsonify({"error": "不支持的文件"}), 400
     
-    filename = secure_filename(file.filename)
-    filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-    file.save(filepath)
+    name = secure_filename(file.filename)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=app.config['UPLOAD_FOLDER'], delete=False) as temporary:
+            temporary_path = temporary.name
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: file.stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+                temporary.write(chunk)
+        stem, extension = os.path.splitext(name)
+        filename = f'{digest.hexdigest()}-{stem[:120]}{extension}'
+        filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        os.replace(temporary_path, filepath)
+        temporary_path = None
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
     
     return jsonify({"filepath": filepath, "url": f"/uploads/{filename}", "preview_url": f"/preview/{filename}"})
+
+def analysis_source(filepath):
+    if not isinstance(filepath, str) or not filepath:
+        raise ValueError("請先上傳有效圖片")
+    source = uploaded_path(os.path.basename(filepath))
+    if not source or os.path.realpath(source) != os.path.realpath(filepath):
+        raise ValueError("請先上傳有效圖片")
+    return source
+
+def read_analysis(source):
+    path = source + '.analysis.json'
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding='utf-8') as file:
+        return json.load(file)
+
+def validate_analysis(data, size):
+    if not isinstance(data, dict):
+        raise ValueError("分析資料格式無效")
+    results = {}
+    for field in ('original', 'edited'):
+        values = data.get(field)
+        if not isinstance(values, dict):
+            raise ValueError("缺少分析結果")
+        percentage = values.get('normal_percentage')
+        if (isinstance(percentage, bool) or not isinstance(percentage, (int, float))
+                or not math.isfinite(percentage) or not 0 <= percentage <= 100):
+            raise ValueError("焊接率須介於 0 至 100")
+        cleaned = {'normal_percentage': percentage}
+        for key in ('condition_1', 'condition_2', 'condition_3'):
+            if not isinstance(values.get(key), bool):
+                raise ValueError("判定須為 PASS 或 FAIL")
+            cleaned[key] = values[key]
+        for key in ('condition_2_details', 'condition_3_details'):
+            if not isinstance(values.get(key), str) or len(values[key]) > 2000:
+                raise ValueError("數值與說明格式無效")
+            cleaned[key] = values[key]
+        results[field] = cleaned
+    results['regions'] = validate_regions(data.get('regions'), *size)
+    return results
+
+@app.route('/analysis-data', methods=['GET', 'POST'])
+def analysis_data():
+    data = (request.get_json(silent=True) or {}) if request.method == 'POST' else {}
+    filepath = data.get('filepath') if request.method == 'POST' else request.args.get('filepath')
+    try:
+        source = analysis_source(filepath)
+        if request.method == 'GET':
+            return jsonify({'analysis': read_analysis(source)})
+        with Image.open(source) as image:
+            analysis = validate_analysis(data.get('analysis'), image.size)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=app.config['UPLOAD_FOLDER'],
+                                             delete=False) as temporary:
+                temp_path = temporary.name
+                json.dump(analysis, temporary, ensure_ascii=False, allow_nan=False)
+            os.replace(temp_path, source + '.analysis.json')
+            temp_path = None
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+        return jsonify({'analysis': analysis})
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return jsonify({'error': f'分析資料處理失敗: {e}'}), 400
 
 def reference_path(layer):
     if layer not in ('SP', 'T1'):
@@ -690,7 +900,14 @@ def reference_status(layer):
     path = reference_path(layer)
     if not path:
         return jsonify({"error": "不支持的層別"}), 400
-    return jsonify({"exists": os.path.isfile(path)})
+    if not os.path.isfile(path):
+        return jsonify({"exists": False, "analysis": None})
+    try:
+        with Image.open(path) as image:
+            analysis = json.loads(image.info['analysis']) if 'analysis' in image.info else None
+        return jsonify({"exists": True, "analysis": analysis})
+    except (OSError, ValueError) as e:
+        return jsonify({"error": f"參考資料讀取失敗: {e}"}), 400
 
 @app.route('/reference', methods=['POST'])
 def create_reference():
@@ -700,17 +917,29 @@ def create_reference():
     destination = reference_path(layer)
     if not destination:
         return jsonify({"error": "不支持的層別"}), 400
-    if not isinstance(filepath, str) or not filepath:
-        return jsonify({"error": "請先上傳有效圖片"}), 400
-    source = uploaded_path(os.path.basename(filepath))
-    if not source or os.path.realpath(source) != os.path.realpath(filepath):
-        return jsonify({"error": "請先上傳有效圖片"}), 400
     try:
+        source = analysis_source(filepath)
         with Image.open(source) as image:
             regions = validate_regions(data.get('regions'), *image.size)
+            saved_analysis = read_analysis(source)
+            if saved_analysis:
+                saved_analysis = validate_analysis(saved_analysis, image.size)
+                if saved_analysis['regions'] != regions:
+                    return jsonify({"error": "選取區域與已存分析資料不同，請重新分析並存檔"}), 400
             metadata = PngImagePlugin.PngInfo()
             metadata.add_text('regions', json.dumps(regions))
-            image.convert('RGB').save(destination, format='PNG', pnginfo=metadata)
+            if saved_analysis:
+                metadata.add_text('analysis', json.dumps(saved_analysis, ensure_ascii=False))
+            temporary_path = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=app.config['REFERENCE_FOLDER'], delete=False) as temporary:
+                    temporary_path = temporary.name
+                    image.convert('RGB').save(temporary, format='PNG', pnginfo=metadata)
+                os.replace(temporary_path, destination)
+                temporary_path = None
+            finally:
+                if temporary_path and os.path.exists(temporary_path):
+                    os.unlink(temporary_path)
         return jsonify({"message": "參考圖面已建立", "layer": layer})
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"建立參考圖面失敗: {e}"}), 400
