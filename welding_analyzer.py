@@ -194,12 +194,45 @@ def index():
             let drag = null;
             let displayScale = 1;
             const viewport = document.getElementById('viewport');
+            const params = new URLSearchParams(window.location.search);
+            const simulationFile = params.get('simulation');
+            const regionStorageKey = simulationFile ? 'simulationRects:' + simulationFile : 'savedRects';
 
-            document.getElementById('layerSelect').addEventListener('change', refreshReferenceStatus);
-            refreshReferenceStatus();
+            if (simulationFile) {
+                document.title = '模擬圖面分析';
+                document.getElementById('sampleIdDisplay').textContent = '模擬圖面';
+                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'simulateBtn']) {
+                    document.getElementById(id).disabled = true;
+                }
+                document.querySelector('button[onclick="uploadImage()"]').disabled = true;
+                fetch('/simulation/' + encodeURIComponent(simulationFile))
+                    .then(r => r.json().then(d => {
+                        if (!r.ok) throw new Error(d.error || '模擬圖面載入失敗');
+                        return d;
+                    }))
+                    .then(d => {
+                        const image = new Image();
+                        image.onload = () => {
+                            filepath = d.filepath;
+                            img = image;
+                            loadRects();
+                            setupCanvas(regions.length === 2 ? regions : d.regions);
+                            document.getElementById('analyzeBtn').disabled = false;
+                            document.getElementById('results').textContent = '模擬圖面已載入，可獨立縮放、調整區域及分析';
+                        };
+                        image.onerror = () => {
+                            document.getElementById('results').textContent = '模擬圖面載入失敗';
+                        };
+                        image.src = d.preview_url;
+                    })
+                    .catch(e => { document.getElementById('results').textContent = e.message; });
+            } else {
+                document.getElementById('layerSelect').addEventListener('change', refreshReferenceStatus);
+                refreshReferenceStatus();
+            }
             
             function loadRects() {
-                const saved = localStorage.getItem('savedRects');
+                const saved = localStorage.getItem(regionStorageKey);
                 if (saved) {
                     try {
                         const parsed = JSON.parse(saved);
@@ -211,7 +244,7 @@ def index():
             }
             
             function saveRects() {
-                localStorage.setItem('savedRects', JSON.stringify(regions));
+                localStorage.setItem(regionStorageKey, JSON.stringify(regions));
             }
 
             function toPolygon(region) {
@@ -297,6 +330,14 @@ def index():
             }
 
             function simulateImage() {
+                const simulationWindow = window.open('about:blank', '_blank', 'popup,width=1400,height=900');
+                if (!simulationWindow) {
+                    alert('請允許此網站開啟彈出視窗，再按「模擬出圖」');
+                    return;
+                }
+                simulationWindow.document.title = '模擬出圖中';
+                simulationWindow.document.body.textContent = '模擬出圖中...';
+                simulationWindow.opener = null;
                 fetch('/simulate', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
@@ -309,20 +350,13 @@ def index():
                     return d;
                 }))
                 .then(d => {
-                    filepath = d.filepath;
-                    const imgObj = new Image();
-                    imgObj.onload = () => {
-                        img = imgObj;
-                        setupCanvas(d.regions);
-                        drawCanvas();
-                        document.getElementById('analyzeBtn').disabled = false;
-                        document.getElementById('referenceBtn').disabled = false;
-                        document.getElementById('results').textContent = '模擬圖面已產生，可調整選取區域後分析';
-                    };
-                    imgObj.onerror = () => alert('模擬圖面載入失敗');
-                    imgObj.src = d.preview_url;
+                    if (simulationWindow.closed) throw new Error('模擬視窗已關閉，請重新模擬');
+                    simulationWindow.location.replace('/?simulation=' + encodeURIComponent(d.filename));
                 })
-                .catch(e => alert(e.message));
+                .catch(e => {
+                    simulationWindow.close();
+                    alert(e.message);
+                });
             }
             
             function setupCanvas(referenceRegions = null) {
@@ -720,8 +754,11 @@ def simulate():
             region_pixels[blue_mask] = blue_pixels[blue_mask]
         filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        Image.fromarray(generated).save(filepath, format='PNG')
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text('regions', json.dumps(regions))
+        Image.fromarray(generated).save(filepath, format='PNG', pnginfo=metadata)
         return jsonify({
+            "filename": filename,
             "filepath": filepath,
             "url": f"/uploads/{filename}",
             "preview_url": f"/preview/{filename}",
@@ -729,6 +766,22 @@ def simulate():
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬參數無效: {e}"}), 400
+
+@app.route('/simulation/<filename>')
+def simulation_details(filename):
+    filepath = uploaded_path(filename)
+    if not filepath or not filename.startswith('simulated-') or not filename.endswith('.png'):
+        return jsonify({"error": "模擬圖面不存在"}), 404
+    try:
+        with Image.open(filepath) as image:
+            regions = validate_regions(json.loads(image.info['regions']), *image.size)
+        return jsonify({
+            "filepath": os.path.join(app.config['UPLOAD_FOLDER'], filename),
+            "preview_url": f"/preview/{filename}",
+            "regions": regions
+        })
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return jsonify({"error": f"模擬圖面載入失敗: {e}"}), 400
 
 def label_connected_components(mask):
     labeled = np.zeros_like(mask, dtype=int)

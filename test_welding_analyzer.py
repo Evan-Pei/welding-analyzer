@@ -76,6 +76,17 @@ class ImageWorkflowTests(unittest.TestCase):
         })
         self.assertEqual(simulated.status_code, 200)
         self.assertEqual(simulated.get_json()['regions'], regions)
+        details = self.client.get('/simulation/' + simulated.get_json()['filename'])
+        self.assertEqual(details.status_code, 200)
+        self.assertEqual(details.get_json()['regions'], regions)
+        self.assertEqual(details.get_json()['filepath'], simulated.get_json()['filepath'])
+        with Image.open(uploaded['filepath']) as source:
+            self.assertTrue(np.all(np.asarray(source) == 100))
+        with Image.open(welding_analyzer.reference_path('SP')) as source:
+            self.assertTrue(np.all(np.asarray(source) == 100))
+        for path in (uploaded['filepath'], details.get_json()['filepath']):
+            analysis = self.client.post('/analyze', json={'filepath': path, 'regions': regions})
+            self.assertEqual(analysis.status_code, 200)
         result = self.client.get(simulated.get_json()['preview_url'])
         with Image.open(io.BytesIO(result.data)) as image:
             generated = np.asarray(image)
@@ -101,6 +112,7 @@ class ImageWorkflowTests(unittest.TestCase):
             'regions': [{'x': 0, 'y': 0, 'w': 10, 'h': 10}]
         })
         self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.client.get('/simulation/reference.tif').status_code, 404)
 
     def test_polygon_analysis_counts_only_selected_pixels(self):
         uploaded = self.upload_tiff().get_json()
