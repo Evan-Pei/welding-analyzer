@@ -14,13 +14,13 @@
 ## 技術堆疊
 
 - **后端**: Python Flask
-- **圖像處理**: OpenCV、NumPy、SciPy
+- **圖像處理**: Pillow、NumPy
 - **前端**: HTML/CSS/JavaScript
 
 ## 安裝
 
 ### 環境要求
-- Python 3.8 或更高版本
+- Python 3.8 至 3.12
 - pip
 
 ### 安裝依賴
