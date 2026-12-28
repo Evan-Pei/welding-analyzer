@@ -55,6 +55,7 @@ def index():
                 display: flex;
                 align-items: center;
                 gap: 15px;
+                flex-wrap: wrap;
             }
             #fileInput { flex: 1; }
             #sampleId { padding: 5px 10px; border: 1px solid #ddd; border-radius: 5px; }
@@ -102,16 +103,14 @@ def index():
                 border-radius: 10px;
                 box-shadow: 0 2px 10px rgba(0,0,0,0.2);
                 padding: 10px;
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                justify-content: center;
                 min-height: 0;
+                min-width: 0;
+                overflow: auto;
             }
-            
+            .canvas-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+            .canvas-viewport { width: 100%; height: calc(100% - 45px); overflow: auto; }
             canvas {
-                max-width: 100%;
-                max-height: 100%;
+                display: block;
                 border: 1px solid #ddd;
                 border-radius: 5px;
                 cursor: crosshair;
@@ -174,7 +173,14 @@ def index():
                     <div class="sample-id-display" id="sampleIdDisplay">-</div>
                 </div>
                 <div class="canvas-wrapper">
-                    <canvas id="canvas"></canvas>
+                    <div class="canvas-tools">
+                        <button onclick="changeZoom(1 / 1.25)">縮小 −</button>
+                        <button onclick="changeZoom(1.25)">放大 ＋</button>
+                        <button onclick="fitImage()">符合視窗</button>
+                        <span id="zoomLevel">100%</span>
+                        <span>拖曳端點調整，雙擊邊線新增端點，拖曳區域移動</span>
+                    </div>
+                    <div class="canvas-viewport" id="viewport"><canvas id="canvas"></canvas></div>
                 </div>
                 <div class="results" id="results">等待圖片上傳...</div>
             </div>
@@ -184,12 +190,10 @@ def index():
             const ctx = canvas.getContext('2d');
             let img = null;
             let filepath = '';
-            let rects = [{x: 100, y: 100, w: 300, h: 300}, {x: 450, y: 100, w: 300, h: 300}];
-            let selectedRect = null;
-            let dragHandle = null;
+            let regions = [];
+            let drag = null;
             let displayScale = 1;
-            let lastMouseX = 0;
-            let lastMouseY = 0;
+            const viewport = document.getElementById('viewport');
 
             document.getElementById('layerSelect').addEventListener('change', refreshReferenceStatus);
             refreshReferenceStatus();
@@ -198,13 +202,22 @@ def index():
                 const saved = localStorage.getItem('savedRects');
                 if (saved) {
                     try {
-                        rects = JSON.parse(saved);
-                    } catch (e) {}
+                        const parsed = JSON.parse(saved);
+                        if (Array.isArray(parsed) && parsed.length === 2) {
+                            regions = parsed.map(toPolygon);
+                        }
+                    } catch (e) { console.error('讀取選取區域失敗:', e); }
                 }
             }
             
             function saveRects() {
-                localStorage.setItem('savedRects', JSON.stringify(getImageRegions()));
+                localStorage.setItem('savedRects', JSON.stringify(regions));
+            }
+
+            function toPolygon(region) {
+                if (region.points) return region;
+                const {x, y, w, h} = region;
+                return {points: [{x, y}, {x: x+w, y}, {x: x+w, y: y+h}, {x, y: y+h}]};
             }
             
             function uploadImage() {
@@ -233,7 +246,7 @@ def index():
                             saveRects();
                             document.getElementById('analyzeBtn').disabled = false;
                             document.getElementById('referenceBtn').disabled = false;
-                            document.getElementById('results').innerHTML = '已加載圖片，調整矩形框後點擊分析';
+                            document.getElementById('results').innerHTML = '已加載圖片，調整兩個選取區域後點擊分析';
                         };
                         imgObj.onerror = () => alert('圖片載入失敗，請確認檔案格式正確');
                         imgObj.src = d.preview_url;
@@ -242,12 +255,7 @@ def index():
             }
 
             function getImageRegions() {
-                return rects.map(r => ({
-                    x: r.x / displayScale,
-                    y: r.y / displayScale,
-                    w: r.w / displayScale,
-                    h: r.h / displayScale
-                }));
+                return regions;
             }
 
             function refreshReferenceStatus() {
@@ -309,7 +317,7 @@ def index():
                         drawCanvas();
                         document.getElementById('analyzeBtn').disabled = false;
                         document.getElementById('referenceBtn').disabled = false;
-                        document.getElementById('results').textContent = '模擬圖面已產生，可調整矩形框後分析';
+                        document.getElementById('results').textContent = '模擬圖面已產生，可調整選取區域後分析';
                     };
                     imgObj.onerror = () => alert('模擬圖面載入失敗');
                     imgObj.src = d.preview_url;
@@ -318,152 +326,144 @@ def index():
             }
             
             function setupCanvas(referenceRegions = null) {
-                const wrapper = canvas.parentElement;
-                const maxWidth = wrapper.clientWidth - 20;
-                const maxHeight = wrapper.clientHeight - 20;
-                
-                const scaleX = maxWidth / img.width;
-                const scaleY = maxHeight / img.height;
-                displayScale = Math.min(scaleX, scaleY, 1);
-                
-                canvas.width = img.width * displayScale;
-                canvas.height = img.height * displayScale;
-                
-                if (referenceRegions) {
-                    rects = referenceRegions;
-                } else if (!localStorage.getItem('savedRects') ||
-                           rects.some(r => r.x >= img.width || r.y >= img.height)) {
-                    rects = [
+                if (referenceRegions) regions = referenceRegions.map(toPolygon);
+                if (regions.length !== 2 || regions.some(r =>
+                    !Array.isArray(r.points) || r.points.length < 3 ||
+                    r.points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y) ||
+                                       p.x < 0 || p.y < 0 || p.x > img.width || p.y > img.height))) {
+                    regions = [
                         {x: img.width * 0.05, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6},
                         {x: img.width * 0.55, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6}
-                    ];
+                    ].map(toPolygon);
                 }
-                rects.forEach(r => {
-                    r.x *= displayScale;
-                    r.y *= displayScale;
-                    r.w *= displayScale;
-                    r.h *= displayScale;
-                });
                 saveRects();
+                fitImage();
             }
-            
+
+            function fitImage() {
+                if (!img) return;
+                displayScale = Math.min(viewport.clientWidth / img.width, viewport.clientHeight / img.height, 1);
+                resizeCanvas();
+            }
+
+            function changeZoom(factor) {
+                if (!img) return;
+                const centerX = (viewport.scrollLeft + viewport.clientWidth / 2) / displayScale;
+                const centerY = (viewport.scrollTop + viewport.clientHeight / 2) / displayScale;
+                displayScale = Math.max(0.05, Math.min(4, displayScale * factor, 8192 / img.width, 8192 / img.height));
+                resizeCanvas();
+                viewport.scrollLeft = centerX * displayScale - viewport.clientWidth / 2;
+                viewport.scrollTop = centerY * displayScale - viewport.clientHeight / 2;
+            }
+
+            function resizeCanvas() {
+                canvas.width = Math.max(1, Math.round(img.width * displayScale));
+                canvas.height = Math.max(1, Math.round(img.height * displayScale));
+                document.getElementById('zoomLevel').textContent = Math.round(displayScale * 100) + '%';
+                drawCanvas();
+            }
+
             function drawCanvas() {
                 ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                rects.forEach((r, i) => {
+                for (const region of regions) {
+                    ctx.beginPath();
+                    region.points.forEach((p, i) => {
+                        if (i === 0) ctx.moveTo(p.x * displayScale, p.y * displayScale);
+                        else ctx.lineTo(p.x * displayScale, p.y * displayScale);
+                    });
+                    ctx.closePath();
+                    ctx.fillStyle = 'rgba(255, 215, 0, 0.1)';
+                    ctx.fill();
                     ctx.strokeStyle = '#FFD700';
                     ctx.lineWidth = 3;
-                    ctx.strokeRect(r.x, r.y, r.w, r.h);
-                    ctx.fillStyle = 'rgba(255, 215, 0, 0.1)';
-                    ctx.fillRect(r.x, r.y, r.w, r.h);
-                    drawHandles(r);
-                });
-            }
-            
-            function drawHandles(r) {
-                const handleSize = 15;
-                const handles = [
-                    {x: r.x, y: r.y}, {x: r.x + r.w/2, y: r.y}, {x: r.x + r.w, y: r.y},
-                    {x: r.x, y: r.y + r.h/2}, {x: r.x + r.w, y: r.y + r.h/2},
-                    {x: r.x, y: r.y + r.h}, {x: r.x + r.w/2, y: r.y + r.h}, {x: r.x + r.w, y: r.y + r.h}
-                ];
-                
-                handles.forEach(h => {
-                    ctx.fillStyle = '#FF0000';
-                    ctx.fillRect(h.x - handleSize/2, h.y - handleSize/2, handleSize, handleSize);
-                    ctx.strokeStyle = '#FFFFFF';
-                    ctx.lineWidth = 2;
-                    ctx.strokeRect(h.x - handleSize/2, h.y - handleSize/2, handleSize, handleSize);
-                });
-            }
-            
-            function getHandleAt(rx, ry) {
-                const handleSize = 25;
-                const r = rects[selectedRect];
-                const checks = {
-                    'nw': () => rx >= r.x - handleSize && rx <= r.x + handleSize && ry >= r.y - handleSize && ry <= r.y + handleSize,
-                    'ne': () => rx >= r.x + r.w - handleSize && rx <= r.x + r.w + handleSize && ry >= r.y - handleSize && ry <= r.y + handleSize,
-                    'sw': () => rx >= r.x - handleSize && rx <= r.x + handleSize && ry >= r.y + r.h - handleSize && ry <= r.y + r.h + handleSize,
-                    'se': () => rx >= r.x + r.w - handleSize && rx <= r.x + r.w + handleSize && ry >= r.y + r.h - handleSize && ry <= r.y + r.h + handleSize,
-                    'n': () => rx >= r.x + handleSize && rx <= r.x + r.w - handleSize && ry >= r.y - handleSize && ry <= r.y + handleSize,
-                    's': () => rx >= r.x + handleSize && rx <= r.x + r.w - handleSize && ry >= r.y + r.h - handleSize && ry <= r.y + r.h + handleSize,
-                    'w': () => rx >= r.x - handleSize && rx <= r.x + handleSize && ry >= r.y + handleSize && ry <= r.y + r.h - handleSize,
-                    'e': () => rx >= r.x + r.w - handleSize && rx <= r.x + r.w + handleSize && ry >= r.y + handleSize && ry <= r.y + r.h - handleSize,
-                    'center': () => true
-                };
-                const handles = ['nw','n','ne','w','e','sw','s','se','center'];
-                for (let h of handles) {
-                    if (checks[h]()) return h;
-                }
-                return null;
-            }
-            
-            canvas.onmousedown = (e) => {
-                if (!img) return;
-                const rect = canvas.getBoundingClientRect();
-                const mx = e.clientX - rect.left;
-                const my = e.clientY - rect.top;
-                
-                selectedRect = -1;
-                for (let i = rects.length - 1; i >= 0; i--) {
-                    const r = rects[i];
-                    if (mx >= r.x - 25 && mx <= r.x + r.w + 25 && my >= r.y - 25 && my <= r.y + r.h + 25) {
-                        selectedRect = i;
-                        break;
+                    ctx.stroke();
+                    for (const p of region.points) {
+                        ctx.fillStyle = '#FF0000';
+                        ctx.fillRect(p.x * displayScale - 5, p.y * displayScale - 5, 10, 10);
+                        ctx.strokeStyle = '#FFFFFF';
+                        ctx.lineWidth = 1;
+                        ctx.strokeRect(p.x * displayScale - 5, p.y * displayScale - 5, 10, 10);
                     }
                 }
-                
-                if (selectedRect === -1) return;
-                
-                dragHandle = getHandleAt(mx, my);
-                lastMouseX = mx;
-                lastMouseY = my;
-                canvas.style.cursor = dragHandle === 'center' ? 'grabbing' : 'move';
-            };
-            
-            canvas.onmousemove = (e) => {
-                if (!img || selectedRect === -1 || !dragHandle) return;
-                const rect = canvas.getBoundingClientRect();
-                const mx = e.clientX - rect.left;
-                const my = e.clientY - rect.top;
-                const r = rects[selectedRect];
-                
-                const dx = mx - lastMouseX;
-                const dy = my - lastMouseY;
-                
-                if (dragHandle === 'nw') {
-                    r.x += dx; r.y += dy; r.w -= dx; r.h -= dy;
-                } else if (dragHandle === 'ne') {
-                    r.y += dy; r.w += dx; r.h -= dy;
-                } else if (dragHandle === 'sw') {
-                    r.x += dx; r.w -= dx; r.h += dy;
-                } else if (dragHandle === 'se') {
-                    r.w += dx; r.h += dy;
-                } else if (dragHandle === 'n') {
-                    r.y += dy; r.h -= dy;
-                } else if (dragHandle === 's') {
-                    r.h += dy;
-                } else if (dragHandle === 'w') {
-                    r.x += dx; r.w -= dx;
-                } else if (dragHandle === 'e') {
-                    r.w += dx;
-                } else if (dragHandle === 'center') {
-                    r.x += dx; r.y += dy;
+            }
+
+            function mousePoint(e) {
+                const box = canvas.getBoundingClientRect();
+                return {x: (e.clientX - box.left - canvas.clientLeft) / displayScale,
+                        y: (e.clientY - box.top - canvas.clientTop) / displayScale};
+            }
+
+            function segmentProjection(p, a, b) {
+                const dx = b.x - a.x, dy = b.y - a.y;
+                const length = dx * dx + dy * dy;
+                const t = length ? Math.max(0, Math.min(1, ((p.x-a.x)*dx + (p.y-a.y)*dy) / length)) : 0;
+                const x = a.x + t * dx, y = a.y + t * dy;
+                return {x, y, distance: Math.hypot(p.x-x, p.y-y), t};
+            }
+
+            function containsPoint(points, p) {
+                let inside = false;
+                for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+                    const a = points[i], b = points[j];
+                    if ((a.y > p.y) !== (b.y > p.y) &&
+                        p.x < (b.x-a.x)*(p.y-a.y)/(b.y-a.y)+a.x) inside = !inside;
                 }
-                
-                r.w = Math.max(50, r.w); 
-                r.h = Math.max(50, r.h);
-                r.x = Math.max(0, Math.min(r.x, canvas.width - r.w));
-                r.y = Math.max(0, Math.min(r.y, canvas.height - r.h));
-                
-                lastMouseX = mx;
-                lastMouseY = my;
-                
-                drawCanvas();
-                saveRects();
+                return inside;
+            }
+
+            canvas.onpointerdown = e => {
+                if (!img || e.button !== 0 || e.detail > 1) return;
+                const p = mousePoint(e);
+                for (let i = regions.length - 1; i >= 0; i--) {
+                    const points = regions[i].points;
+                    const index = points.findIndex(v => Math.hypot(v.x-p.x, v.y-p.y) <= 10/displayScale);
+                    if (index >= 0 || containsPoint(points, p)) {
+                        drag = {region: i, index, last: p};
+                        canvas.setPointerCapture(e.pointerId);
+                        return;
+                    }
+                }
             };
-            
-            canvas.onmouseup = () => { dragHandle = null; canvas.style.cursor = 'crosshair'; };
-            canvas.onmouseleave = () => { dragHandle = null; canvas.style.cursor = 'crosshair'; };
+
+            canvas.onpointermove = e => {
+                if (!drag) return;
+                const p = mousePoint(e), points = regions[drag.region].points;
+                if (drag.index >= 0) {
+                    points[drag.index] = {x: Math.max(0, Math.min(img.width, p.x)),
+                                          y: Math.max(0, Math.min(img.height, p.y))};
+                } else {
+                    const dx = Math.max(-Math.min(...points.map(v => v.x)),
+                        Math.min(img.width - Math.max(...points.map(v => v.x)), p.x-drag.last.x));
+                    const dy = Math.max(-Math.min(...points.map(v => v.y)),
+                        Math.min(img.height - Math.max(...points.map(v => v.y)), p.y-drag.last.y));
+                    points.forEach(v => { v.x += dx; v.y += dy; });
+                }
+                drag.last = p;
+                drawCanvas();
+            };
+
+            canvas.onpointerup = canvas.onpointercancel = () => {
+                if (drag) saveRects();
+                drag = null;
+            };
+
+            canvas.ondblclick = e => {
+                if (!img) return;
+                const p = mousePoint(e);
+                let closest = null;
+                regions.forEach((region, r) => region.points.forEach((a, i) => {
+                    const projection = segmentProjection(p, a, region.points[(i+1) % region.points.length]);
+                    if (projection.t > 0.01 && projection.t < 0.99 &&
+                        projection.distance <= 10/displayScale && (!closest || projection.distance < closest.distance)) {
+                        closest = {...projection, r, i};
+                    }
+                }));
+                if (closest) {
+                    regions[closest.r].points.splice(closest.i + 1, 0, {x: closest.x, y: closest.y});
+                    drawCanvas();
+                    saveRects();
+                }
+            };
             
             function analyzeImage() {
                 if (!filepath || !img) {
@@ -478,9 +478,7 @@ def index():
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
                         filepath: filepath,
-                        scale: 1,
-                        rect1: getImageRegions()[0],
-                        rect2: getImageRegions()[1]
+                        regions: getImageRegions()
                     })
                 })
                 .then(r => r.json())
@@ -566,15 +564,90 @@ def validate_regions(regions, width, height):
     for region in regions:
         if not isinstance(region, dict):
             raise ValueError("焊接區域格式無效")
-        x, y, w, h = (float(region[key]) for key in ('x', 'y', 'w', 'h'))
-        if not all(math.isfinite(value) for value in (x, y, w, h)):
-            raise ValueError("焊接區域座標無效")
-        x1, y1 = max(0, int(x)), max(0, int(y))
-        x2, y2 = min(width, math.ceil(x + w)), min(height, math.ceil(y + h))
-        if w <= 0 or h <= 0 or x2 <= x1 or y2 <= y1:
-            raise ValueError("焊接區域不在圖面內")
-        result.append({'x': x1, 'y': y1, 'w': x2 - x1, 'h': y2 - y1})
+        if 'points' not in region:
+            x, y, w, h = (float(region[key]) for key in ('x', 'y', 'w', 'h'))
+            if not all(math.isfinite(value) for value in (x, y, w, h)):
+                raise ValueError("焊接區域座標無效")
+            x1, y1 = max(0, int(x)), max(0, int(y))
+            x2, y2 = min(width, math.ceil(x + w)), min(height, math.ceil(y + h))
+            if w <= 0 or h <= 0 or x2 <= x1 or y2 <= y1:
+                raise ValueError("焊接區域不在圖面內")
+            result.append({'x': x1, 'y': y1, 'w': x2 - x1, 'h': y2 - y1})
+            continue
+        points = region['points']
+        if not isinstance(points, list) or not 3 <= len(points) <= 100:
+            raise ValueError("每個焊接區域須有 3 至 100 個端點")
+        clean = []
+        for point in points:
+            x, y = float(point['x']), float(point['y'])
+            if not math.isfinite(x) or not math.isfinite(y) or not 0 <= x <= width or not 0 <= y <= height:
+                raise ValueError("焊接區域端點不在圖面內")
+            clean.append({'x': x, 'y': y})
+        area = sum(a['x'] * b['y'] - b['x'] * a['y']
+                   for a, b in zip(clean, clean[1:] + clean[:1]))
+        if abs(area) < 1:
+            raise ValueError("焊接區域面積太小")
+        for i, a in enumerate(clean):
+            b = clean[(i + 1) % len(clean)]
+            if a == b:
+                raise ValueError("焊接區域不能有重複的相鄰端點")
+            for j in range(i + 1, len(clean)):
+                if j == i + 1 or (i == 0 and j == len(clean) - 1):
+                    continue
+                c, d = clean[j], clean[(j + 1) % len(clean)]
+                if segments_intersect(a, b, c, d):
+                    raise ValueError("焊接區域邊線不可交叉")
+        validated = {'points': clean}
+        if not region_mask(validated)[1].any():
+            raise ValueError("焊接區域不包含像素")
+        result.append(validated)
     return result
+
+def segments_intersect(a, b, c, d):
+    def orientation(p, q, r):
+        return (q['x'] - p['x']) * (r['y'] - p['y']) - (q['y'] - p['y']) * (r['x'] - p['x'])
+
+    def on_segment(p, q, r):
+        return (min(p['x'], r['x']) <= q['x'] <= max(p['x'], r['x']) and
+                min(p['y'], r['y']) <= q['y'] <= max(p['y'], r['y']))
+
+    o1, o2, o3, o4 = orientation(a, b, c), orientation(a, b, d), orientation(c, d, a), orientation(c, d, b)
+    if ((o1 > 0 and o2 < 0) or (o1 < 0 and o2 > 0)) and ((o3 > 0 and o4 < 0) or (o3 < 0 and o4 > 0)):
+        return True
+    return ((o1 == 0 and on_segment(a, c, b)) or (o2 == 0 and on_segment(a, d, b)) or
+            (o3 == 0 and on_segment(c, a, d)) or (o4 == 0 and on_segment(c, b, d)))
+
+def region_points(region):
+    if 'points' in region:
+        return region['points']
+    x, y, w, h = (region[k] for k in ('x', 'y', 'w', 'h'))
+    return [{'x': x, 'y': y}, {'x': x + w, 'y': y},
+            {'x': x + w, 'y': y + h}, {'x': x, 'y': y + h}]
+
+def region_mask(region):
+    points = region_points(region)
+    x1, y1 = math.floor(min(p['x'] for p in points)), math.floor(min(p['y'] for p in points))
+    x2, y2 = math.ceil(max(p['x'] for p in points)), math.ceil(max(p['y'] for p in points))
+    xs = np.arange(x1, x2)[None, :] + 0.5
+    ys = np.arange(y1, y2)[:, None] + 0.5
+    mask = np.zeros((y2 - y1, x2 - x1), dtype=bool)
+    for a, b in zip(points, points[1:] + points[:1]):
+        if a['y'] != b['y']:
+            mask ^= ((a['y'] > ys) != (b['y'] > ys)) & (
+                xs < (b['x'] - a['x']) * (ys - a['y']) / (b['y'] - a['y']) + a['x'])
+    return (x1, y1, x2, y2), mask
+
+def distance_to_boundary(region, xs, ys):
+    points = region_points(region)
+    min_distance = np.full(xs.shape, np.inf)
+    for a, b in zip(points, points[1:] + points[:1]):
+        dx, dy = b['x'] - a['x'], b['y'] - a['y']
+        length = dx * dx + dy * dy
+        if not length:
+            continue
+        t = np.clip(((xs - a['x']) * dx + (ys - a['y']) * dy) / length, 0, 1)
+        min_distance = np.minimum(min_distance, np.hypot(xs - a['x'] - t * dx, ys - a['y'] - t * dy))
+    return max(0.0, float(min_distance.min()) - 0.5)
 
 @app.route('/reference/<layer>')
 def reference_status(layer):
@@ -619,13 +692,8 @@ def simulate():
         with Image.open(reference) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
             generated = np.array(image.convert('RGB'))
-        height, width = generated.shape[:2]
         for region in regions:
-            x, y, w, h = (int(region[key]) for key in ('x', 'y', 'w', 'h'))
-            x1, y1 = max(0, x), max(0, y)
-            x2, y2 = min(width, x + w), min(height, y + h)
-            if x2 <= x1 or y2 <= y1:
-                continue
+            (x1, y1, x2, y2), selected = region_mask(region)
             roi_height, roi_width = y2 - y1, x2 - x1
             rng = np.random.default_rng()
             coverage = rng.uniform(0.88, 0.99)
@@ -634,7 +702,7 @@ def simulate():
             noise_image = noise_image.filter(
                 ImageFilter.GaussianBlur(radius=max(1, min(roi_width, roi_height) / 35))
             )
-            blue_mask = np.asarray(noise_image) >= np.quantile(np.asarray(noise_image), 1 - coverage)
+            blue_mask = selected & (np.asarray(noise_image) >= np.quantile(np.asarray(noise_image)[selected], 1 - coverage))
             region_pixels = generated[y1:y2, x1:x2]
             brightness = region_pixels.mean(axis=2)
             blue_pixels = np.stack((
@@ -645,7 +713,7 @@ def simulate():
             original_blue = ((region_pixels[:, :, 2].astype(int) > 100) &
                              (region_pixels[:, :, 2].astype(int) > region_pixels[:, :, 0].astype(int) + 40) &
                              (region_pixels[:, :, 2].astype(int) > region_pixels[:, :, 1].astype(int) + 40))
-            defect_pixels = ~blue_mask & original_blue
+            defect_pixels = selected & ~blue_mask & original_blue
             region_pixels[defect_pixels] = np.repeat(
                 brightness[defect_pixels, None].astype(np.uint8), 3, axis=1
             )
@@ -693,27 +761,20 @@ def analyze():
         img_array = np.array(img)
         height, width = img_array.shape[:2]
         
-        scale = data.get('scale', 1)
-        rect1_data = data.get('rect1', {})
-        rect2_data = data.get('rect2', {})
-        
-        def convert_region(rect):
-            x1 = int(rect['x'] / scale)
-            y1 = int(rect['y'] / scale)
-            x2 = int((rect['x'] + rect['w']) / scale)
-            y2 = int((rect['y'] + rect['h']) / scale)
-            return [x1, y1, x2, y2]
-        
-        region1 = convert_region(rect1_data)
-        region2 = convert_region(rect2_data)
+        regions = data.get('regions')
+        if regions is None:
+            scale = float(data.get('scale', 1))
+            if not math.isfinite(scale) or scale <= 0:
+                return jsonify({"error": "縮放比例無效"}), 400
+            regions = [{key: rect[key] / scale for key in ('x', 'y', 'w', 'h')}
+                       for rect in (data['rect1'], data['rect2'])]
+        try:
+            region1, region2 = validate_regions(regions, width, height)
+        except (KeyError, TypeError, ValueError, OverflowError) as e:
+            return jsonify({"error": f"焊接區域無效: {e}"}), 400
         
         def analyze_region(region):
-            x1, y1, x2, y2 = region
-            x1, x2 = max(0, min(x1, x2)), min(width, max(x1, x2))
-            y1, y2 = max(0, min(y1, y2)), min(height, max(y1, y2))
-            
-            if x2 <= x1 or y2 <= y1:
-                return None
+            (x1, y1, x2, y2), selected = region_mask(region)
             
             roi = img_array[y1:y2, x1:x2]
             roi_height, roi_width = roi.shape[:2]
@@ -722,14 +783,14 @@ def analyze():
             
             for y in range(roi_height):
                 for x in range(roi_width):
-                    r, g, b = roi[y, x]
-                    if b > 100 and b > r + 40 and b > g + 40:
+                    r, g, b = (int(value) for value in roi[y, x])
+                    if selected[y, x] and b > 100 and b > r + 40 and b > g + 40:
                         blue_mask[y, x] = True
             
             blue_pixels = np.sum(blue_mask)
-            total_pixels = roi_height * roi_width
+            total_pixels = np.sum(selected)
             
-            anomaly_mask = ~blue_mask
+            anomaly_mask = selected & ~blue_mask
             labeled, num_features = label_connected_components(anomaly_mask)
             
             anomalies = []
@@ -744,7 +805,8 @@ def analyze():
                     
                     anomaly_width = max_x - min_x + 1
                     anomaly_height = max_y - min_y + 1
-                    dist_to_edge = min(min_x, roi_width - 1 - max_x, min_y, roi_height - 1 - max_y)
+                    dist_to_edge = distance_to_boundary(
+                        region, coords[1] + x1 + 0.5, coords[0] + y1 + 0.5)
                     
                     if anomaly_width > 10 or anomaly_height > 10:
                         anomalies.append({

@@ -102,6 +102,63 @@ class ImageWorkflowTests(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 400)
 
+    def test_polygon_analysis_counts_only_selected_pixels(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [
+            {'points': [{'x': 2, 'y': 2}, {'x': 18, 'y': 2}, {'x': 2, 'y': 18}]},
+            {'points': [{'x': 22, 'y': 22}, {'x': 38, 'y': 22}, {'x': 22, 'y': 38}]}
+        ]
+        with Image.open(uploaded['filepath']) as source:
+            array = np.array(source.convert('RGB'))
+        for region in regions:
+            (x1, y1, x2, y2), mask = welding_analyzer.region_mask(region)
+            array[y1:y2, x1:x2][mask] = (0, 0, 200)
+        Image.fromarray(array).save(uploaded['filepath'])
+        response = self.client.post('/analyze', json={
+            'filepath': uploaded['filepath'], 'regions': regions
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['normal_percentage'], 100.0)
+
+    def test_polygon_reference_simulation_preserves_unselected_pixels(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [
+            {'points': [{'x': 2, 'y': 2}, {'x': 18, 'y': 2}, {'x': 2, 'y': 18}]},
+            {'points': [{'x': 22, 'y': 22}, {'x': 38, 'y': 22}, {'x': 22, 'y': 38}]}
+        ]
+        created = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'T1', 'regions': regions
+        })
+        self.assertEqual(created.status_code, 200)
+        simulated = self.client.post('/simulate', json={'layer': 'T1'})
+        self.assertEqual(simulated.status_code, 200)
+        self.assertEqual(simulated.get_json()['regions'], regions)
+        preview = self.client.get(simulated.get_json()['preview_url'])
+        with Image.open(io.BytesIO(preview.data)) as image:
+            generated = np.asarray(image)
+        selected = np.zeros((40, 40), dtype=bool)
+        for region in regions:
+            (x1, y1, x2, y2), mask = welding_analyzer.region_mask(region)
+            selected[y1:y2, x1:x2] |= mask
+        self.assertTrue(np.all(generated[~selected] == 100))
+        self.assertTrue(np.any(generated[selected] != 100))
+
+    def test_polygon_rejects_invalid_vertices(self):
+        uploaded = self.upload_tiff().get_json()
+        invalid = {'points': [{'x': 0, 'y': 0}, {'x': 10, 'y': 10}, {'x': 20, 'y': 20}]}
+        response = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': [invalid, invalid]
+        })
+        self.assertEqual(response.status_code, 400)
+        crossing = {'points': [
+            {'x': 2, 'y': 2}, {'x': 20, 'y': 20},
+            {'x': 2, 'y': 16}, {'x': 15, 'y': 2}
+        ]}
+        response = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': [crossing, crossing]
+        })
+        self.assertEqual(response.status_code, 400)
+
 
 if __name__ == '__main__':
     unittest.main()
