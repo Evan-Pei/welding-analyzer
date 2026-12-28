@@ -90,6 +90,9 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(details.get_json()['regions'], regions)
         self.assertEqual(details.get_json()['filepath'], simulated.get_json()['filepath'])
         self.assertEqual(details.get_json()['similarity'], simulated.get_json()['similarity'])
+        self.assertEqual(details.get_json()['simulated_rate'], simulated.get_json()['simulated_rate'])
+        self.assertGreaterEqual(details.get_json()['simulated_rate'], 88)
+        self.assertLessEqual(details.get_json()['simulated_rate'], 98)
         self.assertGreaterEqual(details.get_json()['weld_similarity'], 85)
         self.assertLessEqual(details.get_json()['weld_similarity'], 95)
         self.assertGreaterEqual(details.get_json()['background_similarity'], 70)
@@ -272,6 +275,48 @@ class ImageWorkflowTests(unittest.TestCase):
             self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(original[mask], output[mask]))
             self.assertGreaterEqual(similarity, bounds[0])
             self.assertLessEqual(similarity, bounds[1])
+
+    def test_background_variation_is_ninety_percent_of_previous_target(self):
+        image_rng = np.random.default_rng(99)
+        original = image_rng.integers(0, 256, (96, 128, 3), dtype=np.uint8)
+        mask = np.ones(original.shape[:2], dtype=bool)
+        for seed in range(10):
+            expected_rng = np.random.default_rng(seed)
+            expected_rng.integers(0, 256, (3, 4, 3), dtype=np.uint8)
+            previous_variation = expected_rng.uniform(0.16, 0.25)
+            generated, similarity = welding_analyzer.generate_region(
+                original, mask, False, np.random.default_rng(seed))
+            self.assertAlmostEqual((100 - similarity) / 100, 0.9 * previous_variation, delta=0.001)
+            self.assertFalse(np.array_equal(original, generated))
+
+    def test_random_simulated_rate_does_not_change_actual_analysis(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 5, 'y': 5, 'w': 10, 'h': 10},
+                   {'x': 20, 'y': 20, 'w': 10, 'h': 10}]
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
+        self.assertEqual(self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+        }).status_code, 200)
+        simulation = self.client.post('/simulate', json={'layer': 'SP'}).get_json()
+        path = simulation['filepath']
+        original = self.client.post('/analyze', json={'filepath': path, 'regions': regions}).get_json()
+        self.assertEqual(original['normal_percentage'], 0)
+        self.assertFalse(original['condition_1'])
+        self.assertEqual(self.save_thresholds(path, regions).status_code, 200)
+        self.assertEqual(self.client.get('/analysis-data', query_string={'filepath': path}).get_json()['analysis']['original'], original)
+        self.assertEqual(self.client.get('/simulation/' + simulation['filename']).get_json()['simulated_rate'],
+                         simulation['simulated_rate'])
+        with Image.open(path) as image:
+            image.load()
+            metadata = PngImagePlugin.PngInfo()
+            for key, value in image.info.items():
+                if key != 'simulated_rate':
+                    metadata.add_text(key, value)
+            image.save(path, pnginfo=metadata)
+        legacy = self.client.get('/simulation/' + simulation['filename'])
+        self.assertEqual(legacy.status_code, 200)
+        self.assertIsNone(legacy.get_json()['simulated_rate'])
+        self.assertEqual(self.client.post('/analyze', json={'filepath': path, 'regions': regions}).get_json(), original)
 
     def test_weld_similarity_with_small_images_and_extreme_colors(self):
         for size in (1, 2, 7):

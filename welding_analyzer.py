@@ -218,6 +218,7 @@ def index():
             let currentAnalysis = null;
             let analysisDirty = false;
             let simulationThresholds = null;
+            let simulatedRate = null;
             const viewport = document.getElementById('viewport');
             const params = new URLSearchParams(window.location.search);
             const simulationFile = params.get('simulation');
@@ -241,6 +242,7 @@ def index():
                     }))
                     .then(d => {
                         simulationThresholds = d.thresholds;
+                        simulatedRate = d.simulated_rate;
                         const image = new Image();
                         image.onload = () => {
                             filepath = d.filepath;
@@ -602,6 +604,16 @@ def index():
                 });
             }
 
+            function ruleLabels(thresholds) {
+                if (!thresholds) return ['Rule 1: Brazing rate', 'Rule 2: Defect width',
+                    'Rule 3: Defect diameter and distance to outer boundary'];
+                return [
+                    `Rule 1: Brazing rate>${thresholds.brazing_rate_min}%`,
+                    `Rule 2: Defect width≤${thresholds.defect_width_max}% of brazing width`,
+                    `Rule 3: For defect>${thresholds.defect_size_min}mm in diameter, distance≥${thresholds.edge_distance_min}mm to outer boundary`
+                ];
+            }
+
             function renderAnalysis(message, editing = false) {
                 if (simulationFile && !editing) {
                     renderSimulationSummary(message);
@@ -611,12 +623,12 @@ def index():
                 results.innerHTML = `
                     <p id="analysisMessage"></p>
                     <div class="result-item">
-                        <div class="result-label">Rule 1: 焊接率</div>
+                        <div class="result-label" id="editRule1"></div>
                         <label>焊接率 (%) <input id="resultPercentage" type="number" min="0" max="100" step="any"></label>
                         <label>判定 <select id="resultCondition1"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
                     </div>
                     <div class="result-item">
-                        <div class="result-label">Rule 2: 缺陷寬度</div>
+                        <div class="result-label" id="editRule2"></div>
                         <label>數值與說明 <textarea id="resultDetails2" maxlength="2000"></textarea></label>
                         <label>判定 <select id="resultCondition2"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
                     </div>
@@ -629,7 +641,7 @@ def index():
                         <label>距邊下限 (mm) <input id="thresholdDistance" type="number" min="0" step="any"></label>
                     </div>
                     <div class="result-item">
-                        <div class="result-label">Rule 3: 缺陷尺寸及距外邊界距離</div>
+                        <div class="result-label" id="editRule3"></div>
                         <label>數值與說明 <textarea id="resultDetails3" maxlength="2000"></textarea></label>
                         <label>判定 <select id="resultCondition3"><option value="true">PASS</option><option value="false">FAIL</option></select></label>
                     </div>
@@ -638,6 +650,11 @@ def index():
                     <details><summary>查看原始分析結果</summary><pre id="originalAnalysis"></pre></details>`;
                 document.getElementById('analysisMessage').textContent = message;
                 const edited = currentAnalysis.edited;
+                const labels = ruleLabels(simulationFile ? simulationThresholds :
+                    {brazing_rate_min: 85, defect_width_max: 20, defect_size_min: 0.4, edge_distance_min: 1});
+                labels.forEach((label, index) => {
+                    document.getElementById('editRule' + (index + 1)).textContent = label;
+                });
                 document.getElementById('thresholdHelp').textContent = simulationFile ?
                     '此門檻為產生模擬圖時的參考圖面快照，不可修改。' :
                     '存檔並建立參考圖面後，供模擬圖分析使用。舊資料需重新存檔。';
@@ -669,27 +686,31 @@ def index():
                 const results = document.getElementById('results');
                 results.innerHTML = `
                     <p id="analysisMessage"></p>
-                    <div class="result-item" id="summaryRule1"><div class="result-label"></div><div class="result-value"></div></div>
+                    <div class="result-item" id="summaryRule1"><div class="result-label"></div><div id="simulatedRate" class="result-value"></div><div class="result-value"></div><div id="manualRule1" class="result-value"></div></div>
                     <div class="result-item" id="summaryRule2"><div class="result-label"></div><div class="result-value"></div></div>
                     <div class="result-item" id="summaryRule3"><div class="result-label"></div><div class="result-value"></div></div>
                     <button id="editAnalysisBtn">編輯或存檔分析結果</button>
                     <p id="manualNotice"></p>`;
                 document.getElementById('analysisMessage').textContent = message;
                 const edited = currentAnalysis.edited;
+                const original = currentAnalysis.original;
                 const thresholds = simulationThresholds || currentAnalysis.thresholds;
-                const labels = thresholds ? [
-                    `Rule 1: 焊接率 > ${thresholds.brazing_rate_min}%`,
-                    `Rule 2: 缺陷寬度 ≤ 焊接寬度 ${thresholds.defect_width_max}%`,
-                    `Rule 3: 缺陷 > ${thresholds.defect_size_min} mm 時，距邊 ≥ ${thresholds.edge_distance_min} mm`
-                ] : ['Rule 1: 焊接率', 'Rule 2: 缺陷寬度', 'Rule 3: 缺陷尺寸及距邊'];
-                const values = [edited.normal_percentage + '%', edited.condition_2_details, edited.condition_3_details];
+                const labels = ruleLabels(thresholds);
+                const values = [original.normal_percentage + '%', edited.condition_2_details, edited.condition_3_details];
                 for (let i = 1; i <= 3; i++) {
-                    const pass = edited['condition_' + i];
+                    const pass = (i === 1 ? original : edited)['condition_' + i];
                     const item = document.getElementById('summaryRule' + i);
                     item.classList.add(pass ? 'pass' : 'fail');
                     item.querySelector('.result-label').textContent = labels[i - 1];
-                    item.querySelector('.result-value').textContent =
+                    const value = i === 1 ? item.querySelectorAll('.result-value')[1] : item.querySelector('.result-value');
+                    value.textContent = (i === 1 ? '實際分析: ' : '') +
                         (values[i - 1] ? values[i - 1] + ' ' : '') + (pass ? '✓ PASS' : '✗ FAIL');
+                }
+                document.getElementById('simulatedRate').textContent = simulatedRate === null ?
+                    '隨機模擬值: 舊版圖面未提供' : `隨機模擬值: ${simulatedRate.toFixed(2)}%（非分析值）`;
+                if (edited.normal_percentage !== original.normal_percentage || edited.condition_1 !== original.condition_1) {
+                    document.getElementById('manualRule1').textContent = `人工修改: ${edited.normal_percentage}% ` +
+                        (edited.condition_1 ? '✓ PASS' : '✗ FAIL');
                 }
                 if (Object.keys(currentAnalysis.original).some(key => edited[key] !== currentAnalysis.original[key])) {
                     document.getElementById('manualNotice').textContent = '此結果包含人工修改，不代表自動判定。';
@@ -1098,7 +1119,7 @@ def generate_region(original, mask, is_weld, rng=None):
     source = original[ys, xs].astype(np.int16)
     warped = original[source_y, source_x].astype(np.int16)
     warp_difference = warped - source
-    target = rng.uniform(0.052, 0.058) if is_weld else rng.uniform(0.16, 0.25)
+    target = rng.uniform(0.052, 0.058) if is_weld else 0.9 * rng.uniform(0.16, 0.25)
     budget = target * 255 * source.size
     score = field[ys, xs, 2]
     eligible = np.any(warp_difference != 0, axis=1)
@@ -1187,6 +1208,7 @@ def simulate():
         background, background_similarity = generate_background(original, ~selected_pixels)
         generated[~selected_pixels] = background[~selected_pixels]
         similarity = rgb_similarity(original, generated)
+        simulated_rate = int(np.random.default_rng().integers(8800, 9801)) / 100
         filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
         filepath = os.path.join(app.config['UPLOAD_FOLDER'], filename)
         metadata = PngImagePlugin.PngInfo()
@@ -1196,6 +1218,7 @@ def simulate():
         metadata.add_text('background_similarity', json.dumps(background_similarity))
         metadata.add_text('thresholds', json.dumps(thresholds))
         metadata.add_text('sample_id', sample_id)
+        metadata.add_text('simulated_rate', str(simulated_rate))
         Image.fromarray(generated).save(filepath, format='PNG', pnginfo=metadata)
         return jsonify({
             "filename": filename,
@@ -1207,7 +1230,8 @@ def simulate():
             "weld_similarity": weld_similarity,
             "background_similarity": background_similarity,
             "thresholds": thresholds,
-            "sample_id": sample_id
+            "sample_id": sample_id,
+            "simulated_rate": simulated_rate
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬參數無效: {e}"}), 400
@@ -1225,6 +1249,9 @@ def simulation_details(filename):
             background_similarity = json.loads(image.info['background_similarity']) if 'background_similarity' in image.info else None
             thresholds = validate_thresholds(json.loads(image.info['thresholds'])) if 'thresholds' in image.info else None
             sample_id = validate_sample_id(image.info.get('sample_id', ''))
+            simulated_rate = float(image.info['simulated_rate']) if 'simulated_rate' in image.info else None
+            if simulated_rate is not None and (not math.isfinite(simulated_rate) or not 88 <= simulated_rate <= 98):
+                raise ValueError('隨機模擬值無效')
         return jsonify({
             "filepath": os.path.join(app.config['UPLOAD_FOLDER'], filename),
             "preview_url": f"/preview/{filename}",
@@ -1233,7 +1260,8 @@ def simulation_details(filename):
             "weld_similarity": weld_similarity,
             "background_similarity": background_similarity,
             "thresholds": thresholds,
-            "sample_id": sample_id
+            "sample_id": sample_id,
+            "simulated_rate": simulated_rate
         })
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"模擬圖面載入失敗: {e}"}), 400
