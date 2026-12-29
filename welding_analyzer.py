@@ -15,8 +15,9 @@ from PIL import Image, PngImagePlugin
 from werkzeug.utils import secure_filename
 
 app = Flask(__name__)
-app.config['UPLOAD_FOLDER'] = 'uploads'
-app.config['REFERENCE_FOLDER'] = 'references'
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+app.config['UPLOAD_FOLDER'] = os.path.join(APP_DIR, 'uploads')
+app.config['REFERENCE_FOLDER'] = os.path.join(APP_DIR, 'references')
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 os.makedirs(app.config['REFERENCE_FOLDER'], exist_ok=True)
@@ -1975,6 +1976,8 @@ def analyze():
 if __name__ == '__main__':
     print("🚀 焊接分析服務啟動...")
     print("訪問: http://localhost:5000")
+    print("上傳與分析資料: " + app.config['UPLOAD_FOLDER'])
+    print("參考圖面紀錄: " + app.config['REFERENCE_FOLDER'])
     app.run(debug=False, port=5000, use_reloader=False)
 
 

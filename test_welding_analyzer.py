@@ -1,5 +1,7 @@
 import io
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -757,6 +759,18 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(result.status_code, 400)
         self.assertIn('尚未保存判定門檻', result.get_json()['error'])
 
+
+    def test_storage_folders_do_not_depend_on_start_directory(self):
+        module_dir = os.path.dirname(os.path.abspath(welding_analyzer.__file__))
+        with tempfile.TemporaryDirectory() as other_dir:
+            result = subprocess.run(
+                [sys.executable, '-c',
+                 'import welding_analyzer as w; print(w.app.config["UPLOAD_FOLDER"]); print(w.app.config["REFERENCE_FOLDER"])'],
+                cwd=other_dir, capture_output=True, text=True, check=True,
+                env=dict(os.environ, PYTHONPATH=module_dir))
+            self.assertEqual(result.stdout.split(), [os.path.join(module_dir, 'uploads'),
+                                                     os.path.join(module_dir, 'references')])
+            self.assertEqual(os.listdir(other_dir), [])
 
 if __name__ == '__main__':
     unittest.main()
