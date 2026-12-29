@@ -116,7 +116,7 @@ def index():
                 min-width: 0;
                 overflow: auto;
             }
-            .canvas-tools { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+            .canvas-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
             .canvas-viewport { width: 100%; height: calc(100% - 45px); overflow: auto; }
             .simulation-toolbar { display: none; }
             .simulation-view .upload-section { display: none; }
@@ -223,6 +223,18 @@ def index():
                         <button onclick="fitImage()">符合視窗</button>
                         <button id="deleteRegionsBtn" onclick="deleteRegions()" disabled>刪除框選框</button>
                         <button id="restoreRegionsBtn" onclick="restoreRegions()" disabled>重新建立框選框</button>
+                        <label for="weldMode">焊接面:</label>
+                        <select id="weldMode" onchange="changeWeldMode()">
+                            <option value="legacy">舊版兩框</option>
+                            <option value="single">單一封閉線</option>
+                            <option value="separate">兩個獨立封閉線</option>
+                            <option value="ring">兩線之間（環狀）</option>
+                        </select>
+                        <button id="drawSampleBtn" onclick="startBoundary('sample')" disabled>畫樣品面</button>
+                        <button id="drawWeld1Btn" onclick="startBoundary(0)" disabled>畫焊接線 1 / 外線</button>
+                        <button id="drawWeld2Btn" onclick="startBoundary(1)" disabled>畫焊接線 2 / 內線</button>
+                        <button id="finishBoundaryBtn" onclick="finishBoundary()" disabled>閉合線</button>
+                        <button id="cancelBoundaryBtn" onclick="cancelBoundary()" disabled>取消畫線</button>
                         <span id="zoomLevel">100%</span>
                         <span>拖曳端點調整，雙擊邊線新增端點，拖曳區域移動</span>
                     </div>
@@ -237,6 +249,9 @@ def index():
             let img = null;
             let filepath = '';
             let regions = [];
+            let weldMode = 'legacy';
+            let sampleRegion = null;
+            let boundaryDraft = null;
             let drag = null;
             let displayScale = 1;
             let currentAnalysis = null;
@@ -297,11 +312,21 @@ def index():
             function loadRects() {
                 const saved = localStorage.getItem(regionStorageKey);
                 regions = [];
+                weldMode = 'legacy';
+                sampleRegion = null;
                 if (saved) {
                     try {
                         const parsed = JSON.parse(saved);
                         if (Array.isArray(parsed) && (parsed.length === 0 || parsed.length === 2)) {
+                            weldMode = 'legacy';
+                            sampleRegion = null;
                             regions = parsed.map(toPolygon);
+                            return true;
+                        }
+                        if (parsed && ['single', 'separate', 'ring'].includes(parsed.mode) && Array.isArray(parsed.weld)) {
+                            weldMode = parsed.mode;
+                            sampleRegion = parsed.sample ? toPolygon(parsed.sample) : null;
+                            regions = parsed.weld.map(toPolygon);
                             return true;
                         }
                     } catch (e) { console.error('讀取選取區域失敗:', e); }
@@ -310,7 +335,8 @@ def index():
             }
             
             function saveRects() {
-                localStorage.setItem(regionStorageKey, JSON.stringify(regions));
+                localStorage.setItem(regionStorageKey, JSON.stringify(weldMode === 'legacy' ? regions :
+                    {mode: weldMode, weld: regions, sample: sampleRegion}));
             }
 
             function toPolygon(region) {
@@ -343,6 +369,8 @@ def index():
                             regionRevision++;
                             filepath = d.filepath;
                             img = imgObj;
+                            boundaryDraft = null;
+                            drag = null;
                             currentAnalysis = null;
                             analysisDirty = false;
                             const hasSavedRects = loadRects();
@@ -358,7 +386,7 @@ def index():
             }
 
             function getImageRegions() {
-                return regions;
+                return weldMode === 'legacy' ? regions : {mode: weldMode, weld: regions, sample: sampleRegion};
             }
 
             function refreshReferenceStatus(preferredId = null) {
@@ -426,6 +454,7 @@ def index():
                         regionRevision++;
                         filepath = d.filepath;
                         img = image;
+                        boundaryDraft = null;
                         drag = null;
                         currentAnalysis = d.analysis;
                         analysisDirty = false;
@@ -447,8 +476,8 @@ def index():
                     alert('請先上傳圖片');
                     return;
                 }
-                if (regions.length !== 2) {
-                    alert('請先重新建立兩個框選框');
+                if (!regionsReady()) {
+                    alert('請先完成樣品面和焊接面設定');
                     return;
                 }
                 if (analysisDirty) {
@@ -538,18 +567,80 @@ def index():
             }
             
             function updateRegionButtons() {
-                const ready = !!img, hasRegions = regions.length === 2;
-                document.getElementById('deleteRegionsBtn').disabled = !ready || !hasRegions;
-                document.getElementById('restoreRegionsBtn').disabled = !ready || hasRegions;
-                document.getElementById('analyzeBtn').disabled = !ready || !hasRegions;
-                if (!simulationFile) document.getElementById('referenceBtn').disabled = !ready || !hasRegions;
+                const ready = !!img, hasRegions = regionsReady(), drawing = !!boundaryDraft;
+                document.getElementById('weldMode').value = weldMode;
+                document.getElementById('weldMode').disabled = !ready || drawing;
+                document.getElementById('deleteRegionsBtn').disabled = !ready || drawing || (!regions.length && !sampleRegion);
+                document.getElementById('restoreRegionsBtn').disabled = !ready || drawing || weldMode !== 'legacy' || regions.length === 2;
+                document.getElementById('drawSampleBtn').disabled = !ready || drawing || weldMode === 'legacy';
+                document.getElementById('drawWeld1Btn').disabled = !ready || drawing || weldMode === 'legacy';
+                document.getElementById('drawWeld2Btn').disabled = !ready || drawing || !regions[0] || !['separate', 'ring'].includes(weldMode);
+                document.getElementById('finishBoundaryBtn').disabled = !drawing || boundaryDraft.points.length < 3;
+                document.getElementById('cancelBoundaryBtn').disabled = !drawing;
+                document.getElementById('analyzeBtn').disabled = !ready || drawing || !hasRegions;
+                if (!simulationFile) document.getElementById('referenceBtn').disabled = !ready || drawing || !hasRegions;
+            }
+
+            function regionsReady() {
+                return weldMode === 'legacy' ? regions.length === 2 :
+                    !!sampleRegion && regions.length === (weldMode === 'single' ? 1 : 2) &&
+                    !!regions[0] && (weldMode === 'single' || !!regions[1]);
+            }
+
+            function invalidateRegions() {
+                regionRevision++;
+                currentAnalysis = null;
+                analysisDirty = false;
+                if (simulationFile) document.getElementById('simulationAnalysisControls').hidden = true;
+                document.getElementById('results').textContent = '區域已變更，請重新分析';
+            }
+
+            function changeWeldMode() {
+                const select = document.getElementById('weldMode');
+                if (analysisDirty && !confirm('目前分析資料尚未存檔，變更模式會捨棄修改。繼續？')) {
+                    select.value = weldMode;
+                    return;
+                }
+                weldMode = select.value;
+                regions = [];
+                sampleRegion = null;
+                invalidateRegions();
+                if (weldMode === 'legacy') setupCanvas();
+                else { saveRects(); drawCanvas(); updateRegionButtons(); }
+            }
+
+            function startBoundary(target) {
+                if (analysisDirty && !confirm('目前分析資料尚未存檔，重畫邊界將捨棄修改。繼續？')) return;
+                regionRevision++;
+                boundaryDraft = {target, points: []};
+                updateRegionButtons();
+                document.getElementById('results').textContent = '依序點選邊界頂點，至少三點後按「閉合線」';
+            }
+
+            function finishBoundary() {
+                if (!boundaryDraft || boundaryDraft.points.length < 3) return;
+                const polygon = {points: boundaryDraft.points};
+                if (boundaryDraft.target === 'sample') sampleRegion = polygon;
+                else regions[boundaryDraft.target] = polygon;
+                boundaryDraft = null;
+                invalidateRegions();
+                saveRects();
+                drawCanvas();
+                updateRegionButtons();
+            }
+
+            function cancelBoundary() {
+                boundaryDraft = null;
+                drawCanvas();
+                updateRegionButtons();
             }
 
             function deleteRegions() {
-                if (!img || regions.length !== 2) return;
+                if (!img || (!regions.length && !sampleRegion)) return;
                 if (analysisDirty && !confirm('目前分析資料尚未存檔，刪除框選框會捨棄修改。繼續？')) return;
                 regionRevision++;
                 regions = [];
+                sampleRegion = null;
                 drag = null;
                 currentAnalysis = null;
                 analysisDirty = false;
@@ -571,8 +662,12 @@ def index():
             }
 
             function setupCanvas(referenceRegions = null, preserveEmpty = false) {
-                if (referenceRegions) regions = referenceRegions.map(toPolygon);
-                if (!(preserveEmpty && regions.length === 0) && (regions.length !== 2 || regions.some(r =>
+                if (referenceRegions) {
+                    weldMode = Array.isArray(referenceRegions) ? 'legacy' : referenceRegions.mode;
+                    sampleRegion = Array.isArray(referenceRegions) ? null : toPolygon(referenceRegions.sample);
+                    regions = (Array.isArray(referenceRegions) ? referenceRegions : referenceRegions.weld).map(toPolygon);
+                }
+                if (weldMode === 'legacy' && !(preserveEmpty && regions.length === 0) && (regions.length !== 2 || regions.some(r =>
                     !Array.isArray(r.points) || r.points.length < 3 ||
                     r.points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y) ||
                                        p.x < 0 || p.y < 0 || p.x > img.width || p.y > img.height)))) {
@@ -611,7 +706,7 @@ def index():
 
             function drawCanvas() {
                 ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-                for (const region of regions) {
+                for (const region of [...regions.filter(Boolean), ...(sampleRegion ? [sampleRegion] : [])]) {
                     ctx.beginPath();
                     region.points.forEach((p, i) => {
                         if (i === 0) ctx.moveTo(p.x * displayScale, p.y * displayScale);
@@ -620,7 +715,7 @@ def index():
                     ctx.closePath();
                     ctx.fillStyle = 'rgba(255, 215, 0, 0.1)';
                     ctx.fill();
-                    ctx.strokeStyle = '#FFD700';
+                    ctx.strokeStyle = region === sampleRegion ? '#00c6ff' : '#FFD700';
                     ctx.lineWidth = 3;
                     ctx.stroke();
                     for (const p of region.points) {
@@ -629,6 +724,18 @@ def index():
                         ctx.strokeStyle = '#FFFFFF';
                         ctx.lineWidth = 1;
                         ctx.strokeRect(p.x * displayScale - 5, p.y * displayScale - 5, 10, 10);
+                    }
+                    if (boundaryDraft && boundaryDraft.points.length) {
+                        ctx.beginPath();
+                        boundaryDraft.points.forEach((p, i) => {
+                            if (!i) ctx.moveTo(p.x * displayScale, p.y * displayScale);
+                            else ctx.lineTo(p.x * displayScale, p.y * displayScale);
+                            ctx.fillStyle = '#ff00ff';
+                            ctx.fillRect(p.x * displayScale - 4, p.y * displayScale - 4, 8, 8);
+                        });
+                        ctx.strokeStyle = '#ff00ff';
+                        ctx.lineWidth = 2;
+                        ctx.stroke();
                     }
                 }
             }
@@ -660,7 +767,16 @@ def index():
             canvas.onpointerdown = e => {
                 if (!img || e.button !== 0 || e.detail > 1) return;
                 const p = mousePoint(e);
+                if (boundaryDraft) {
+                    if (boundaryDraft.points.length >= 100) { alert('最多 100 個頂點'); return; }
+                    boundaryDraft.points.push({x: Math.max(0, Math.min(img.width, p.x)),
+                                               y: Math.max(0, Math.min(img.height, p.y))});
+                    drawCanvas();
+                    updateRegionButtons();
+                    return;
+                }
                 for (let i = regions.length - 1; i >= 0; i--) {
+                    if (!regions[i]) continue;
                     const points = regions[i].points;
                     const index = points.findIndex(v => Math.hypot(v.x-p.x, v.y-p.y) <= 10/displayScale);
                     if (index >= 0 || containsPoint(points, p)) {
@@ -673,6 +789,7 @@ def index():
 
             canvas.onpointermove = e => {
                 if (!drag) return;
+                regionRevision++;
                 const p = mousePoint(e), points = regions[drag.region].points;
                 if (drag.index >= 0) {
                     points[drag.index] = {x: Math.max(0, Math.min(img.width, p.x)),
@@ -694,10 +811,10 @@ def index():
             };
 
             canvas.ondblclick = e => {
-                if (!img) return;
+                if (!img || boundaryDraft) return;
                 const p = mousePoint(e);
                 let closest = null;
-                regions.forEach((region, r) => region.points.forEach((a, i) => {
+                regions.filter(Boolean).forEach((region, r) => region.points.forEach((a, i) => {
                     const projection = segmentProjection(p, a, region.points[(i+1) % region.points.length]);
                     if (projection.t > 0.01 && projection.t < 0.99 &&
                         projection.distance <= 10/displayScale && (!closest || projection.distance < closest.distance)) {
@@ -707,6 +824,7 @@ def index():
                 if (closest) {
                     regions[closest.r].points.splice(closest.i + 1, 0, {x: closest.x, y: closest.y});
                     drawCanvas();
+                    regionRevision++;
                     saveRects();
                 }
             };
@@ -716,8 +834,8 @@ def index():
                     alert('請先上傳圖片');
                     return;
                 }
-                if (regions.length !== 2) {
-                    alert('請先重新建立兩個框選框');
+                if (!regionsReady()) {
+                    alert('請先完成樣品面和焊接面設定');
                     return;
                 }
                 if (analysisDirty && !confirm('目前修改尚未存檔，重新分析會捨棄修改。繼續？')) return;
@@ -905,9 +1023,20 @@ def index():
                     alert('請輸入 0 到 100 之間的焊接率');
                     return;
                 }
-                if (JSON.stringify(currentAnalysis.regions) !== JSON.stringify(getImageRegions())) {
+                if (canonicalJson(normalizeRegions(currentAnalysis.regions)) !== canonicalJson(normalizeRegions(getImageRegions()))) {
                     alert('選取區域已變更，請先重新分析再存檔');
                     return;
+                }
+
+                function canonicalJson(value) {
+                    if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
+                    if (value && typeof value === 'object')
+                        return '{' + Object.keys(value).sort().map(key => JSON.stringify(key) + ':' + canonicalJson(value[key])).join(',') + '}';
+                    return JSON.stringify(value);
+                }
+                function normalizeRegions(value) {
+                    if (Array.isArray(value)) return value.map(toPolygon);
+                    return {mode: value.mode, weld: value.weld.map(toPolygon), sample: toPolygon(value.sample)};
                 }
                 const edited = {
                     normal_percentage: Number(percentageInput.value),
@@ -925,7 +1054,7 @@ def index():
                     if (!input.value || !input.checkValidity()) { alert('請輸入有效的模擬判定門檻'); return; }
                     thresholds[key] = Number(input.value);
                 }
-                const record = {...currentAnalysis, edited, thresholds};
+                const record = {...currentAnalysis, regions: getImageRegions(), edited, thresholds};
                 const savedFile = filepath;
                 const fields = document.querySelectorAll('#results input, #results textarea, #results select, #saveAnalysisBtn');
                 document.getElementById('deleteRegionsBtn').disabled = true;
@@ -1126,6 +1255,27 @@ def read_reference(path, layer, reference_id):
         }
 
 def validate_regions(regions, width, height):
+    if isinstance(regions, dict):
+        mode = regions.get('mode')
+        weld = regions.get('weld')
+        if mode not in ('single', 'separate', 'ring') or not isinstance(weld, list):
+            raise ValueError("焊接面設定無效")
+        if len(weld) != (1 if mode == 'single' else 2):
+            raise ValueError("焊接面封閉線數量不正確")
+        polygons = [validate_regions([part, part], width, height)[0]
+                    for part in weld]
+        sample = validate_regions([regions.get('sample')] * 2, width, height)[0]
+        for polygon in polygons:
+            if not polygon_inside(polygon, sample):
+                raise ValueError("焊接面封閉線必須完全位於樣品面內且不可接觸邊界")
+        if mode == 'ring' and not polygon_inside(polygons[1], polygons[0]):
+            raise ValueError("環狀焊接面的內線必須完全位於外線內且不可接觸邊界")
+        if mode == 'separate' and polygons_overlap(polygons[0], polygons[1]):
+            raise ValueError("兩個焊接面不可重疊或接觸")
+        result = {'mode': mode, 'weld': polygons, 'sample': sample}
+        if not geometry_mask(result, width, height).any():
+            raise ValueError("焊接面不包含像素")
+        return result
     if not isinstance(regions, list) or len(regions) != 2:
         raise ValueError("請設定兩個焊接區域")
     result = []
@@ -1204,6 +1354,51 @@ def region_mask(region):
             mask ^= ((a['y'] > ys) != (b['y'] > ys)) & (
                 xs < (b['x'] - a['x']) * (ys - a['y']) / (b['y'] - a['y']) + a['x'])
     return (x1, y1, x2, y2), mask
+
+def point_inside_polygon(point, polygon):
+    inside = False
+    points = region_points(polygon)
+    for a, b in zip(points, points[1:] + points[:1]):
+        if ((a['y'] > point['y']) != (b['y'] > point['y']) and
+                point['x'] < (b['x'] - a['x']) * (point['y'] - a['y']) /
+                (b['y'] - a['y']) + a['x']):
+            inside = not inside
+    return inside
+
+def boundaries_intersect(first, second):
+    a = region_points(first)
+    b = region_points(second)
+    return any(segments_intersect(p, q, r, s)
+               for p, q in zip(a, a[1:] + a[:1])
+               for r, s in zip(b, b[1:] + b[:1]))
+
+def polygon_inside(inner, outer):
+    return not boundaries_intersect(inner, outer) and point_inside_polygon(region_points(inner)[0], outer)
+
+def polygons_overlap(first, second):
+    return (boundaries_intersect(first, second) or
+            point_inside_polygon(region_points(first)[0], second) or
+            point_inside_polygon(region_points(second)[0], first))
+
+def geometry_mask(geometry, width, height):
+    mask = np.zeros((height, width), dtype=bool)
+    parts = geometry['weld'] if isinstance(geometry, dict) else geometry
+    for index, region in enumerate(parts):
+        (x1, y1, x2, y2), selected = region_mask(region)
+        if isinstance(geometry, dict) and geometry['mode'] == 'ring' and index == 1:
+            mask[y1:y2, x1:x2] &= ~selected
+        else:
+            mask[y1:y2, x1:x2] |= selected
+    return mask
+
+def regions_equal(first, second):
+    if isinstance(first, dict) != isinstance(second, dict):
+        return False
+    if isinstance(first, dict):
+        return (first['mode'] == second['mode'] and
+                [region_points(p) for p in first['weld']] == [region_points(p) for p in second['weld']] and
+                region_points(first['sample']) == region_points(second['sample']))
+    return [region_points(p) for p in first] == [region_points(p) for p in second]
 
 def distance_to_boundary(region, xs, ys):
     points = region_points(region)
@@ -1299,8 +1494,7 @@ def create_reference():
             saved_analysis = read_analysis(source)
             if saved_analysis:
                 saved_analysis = validate_analysis(saved_analysis, image.size)
-                if ([region_points(region) for region in saved_analysis['regions']] !=
-                        [region_points(region) for region in regions]):
+                if not regions_equal(saved_analysis['regions'], regions):
                     return jsonify({"error": "選取區域與已存分析資料不同，請重新分析並存檔"}), 400
             metadata = PngImagePlugin.PngInfo()
             metadata.add_text('regions', json.dumps(regions))
@@ -1507,10 +1701,7 @@ def simulate():
             sample_id = (supplied_sample_id if supplied_sample_id is not None
                          else validate_sample_id(image.info.get('sample_id', '')))
             original = np.array(image.convert('RGB'))
-        selected_pixels = np.zeros(original.shape[:2], dtype=bool)
-        for region in regions:
-            (x1, y1, x2, y2), selected = region_mask(region)
-            selected_pixels[y1:y2, x1:x2] |= selected
+        selected_pixels = geometry_mask(regions, original.shape[1], original.shape[0])
         generated, weld_similarity = simulate_weld(original, selected_pixels)
         background, background_similarity = generate_background(original, ~selected_pixels)
         generated[~selected_pixels] = background[~selected_pixels]
@@ -1616,12 +1807,15 @@ def analyze():
             regions = [{key: rect[key] / scale for key in ('x', 'y', 'w', 'h')}
                        for rect in (data['rect1'], data['rect2'])]
         try:
-            region1, region2 = validate_regions(regions, width, height)
+            regions = validate_regions(regions, width, height)
         except (KeyError, TypeError, ValueError, OverflowError) as e:
             return jsonify({"error": f"焊接區域無效: {e}"}), 400
         
-        def analyze_region(region):
+        def analyze_region(region, hole=None):
             (x1, y1, x2, y2), selected = region_mask(region)
+            if hole:
+                (hx1, hy1, hx2, hy2), hole_mask = region_mask(hole)
+                selected[hy1-y1:hy2-y1, hx1-x1:hx2-x1] &= ~hole_mask
             
             roi = img_array[y1:y2, x1:x2]
             roi_height, roi_width = roi.shape[:2]
@@ -1644,6 +1838,9 @@ def analyze():
                     anomaly_height = max_y - min_y + 1
                     dist_to_edge = distance_to_boundary(
                         region, coords[1] + x1 + 0.5, coords[0] + y1 + 0.5)
+                    if hole:
+                        dist_to_edge = min(dist_to_edge, distance_to_boundary(
+                            hole, coords[1] + x1 + 0.5, coords[0] + y1 + 0.5))
                     
                     if is_simulation or anomaly_width > 10 or anomaly_height > 10:
                         anomalies.append({
@@ -1661,8 +1858,10 @@ def analyze():
                 "anomalies": anomalies
             }
         
-        result1 = analyze_region(region1)
-        result2 = analyze_region(region2)
+        parts = regions['weld'] if isinstance(regions, dict) else regions
+        is_ring = isinstance(regions, dict) and regions['mode'] == 'ring'
+        result1 = analyze_region(parts[0], parts[1] if is_ring else None)
+        result2 = analyze_region(parts[1]) if len(parts) == 2 and not is_ring else None
         
         if result1 is None and result2 is None:
             return jsonify({"error": "焊接區域為空"}), 400

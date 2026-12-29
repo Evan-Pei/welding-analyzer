@@ -215,6 +215,99 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(loaded.get_json()['regions'], regions)
         self.assertIsNone(loaded.get_json()['analysis'])
 
+    def test_new_geometry_analysis_reference_and_simulation(self):
+        uploaded = self.upload_tiff().get_json()
+        sample = {'x': 0, 'y': 0, 'w': 40, 'h': 40}
+        outer = {'x': 5, 'y': 5, 'w': 30, 'h': 30}
+        inner = {'x': 15, 'y': 15, 'w': 10, 'h': 10}
+        second = {'x': 25, 'y': 25, 'w': 8, 'h': 8}
+        first = {'x': 5, 'y': 5, 'w': 8, 'h': 8}
+        image = np.full((40, 40, 3), (10, 10, 200), dtype=np.uint8)
+        image[15:25, 15:25] = (200, 30, 30)
+        Image.fromarray(image).save(uploaded['filepath'], format='TIFF')
+        for geometry in (
+            {'mode': 'single', 'weld': [outer], 'sample': sample},
+            {'mode': 'separate', 'weld': [first, second], 'sample': sample},
+            {'mode': 'ring', 'weld': [outer, inner], 'sample': sample},
+        ):
+            with self.subTest(mode=geometry['mode']):
+                original = self.client.post('/analyze', json={
+                    'filepath': uploaded['filepath'], 'regions': geometry
+                })
+                self.assertEqual(original.status_code, 200, original.get_json())
+                if geometry['mode'] in ('ring', 'separate'):
+                    self.assertEqual(original.get_json()['normal_percentage'], 100)
+                self.assertEqual(self.save_thresholds(uploaded['filepath'], geometry).status_code, 200)
+                created = self.client.post('/reference', json={
+                    'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': geometry,
+                    'name': geometry['mode']
+                })
+                self.assertEqual(created.status_code, 200, created.get_json())
+                reference_id = created.get_json()['id']
+                loaded = self.client.post('/reference/SP/load', json={'reference_id': reference_id})
+                self.assertEqual(loaded.get_json()['regions'], geometry)
+                simulated = self.client.post('/simulate', json={'layer': 'SP', 'reference_id': reference_id})
+                self.assertEqual(simulated.status_code, 200, simulated.get_json())
+                self.assertEqual(simulated.get_json()['regions'], geometry)
+                details = self.client.get('/simulation/' + simulated.get_json()['filename'])
+                self.assertEqual(details.get_json()['regions'], geometry)
+                self.assertEqual(self.client.post('/analyze', json={
+                    'filepath': simulated.get_json()['filepath'], 'regions': geometry
+                }).status_code, 200)
+
+    def test_invalid_new_geometry_is_rejected(self):
+        sample = {'x': 0, 'y': 0, 'w': 40, 'h': 40}
+        outer = {'x': 4, 'y': 4, 'w': 30, 'h': 30}
+        for geometry in (
+            {'mode': 'ring', 'weld': [outer, {'x': 1, 'y': 1, 'w': 8, 'h': 8}], 'sample': sample},
+            {'mode': 'separate', 'weld': [outer, {'x': 5, 'y': 5, 'w': 8, 'h': 8}], 'sample': sample},
+            {'mode': 'single', 'weld': [sample], 'sample': sample},
+            {'mode': 'single', 'weld': [outer], 'sample': None},
+        ):
+            with self.subTest(geometry=geometry), self.assertRaises((ValueError, KeyError, TypeError)):
+                welding_analyzer.validate_regions(geometry, 40, 40)
+
+    def test_ring_rule_three_checks_inner_boundary(self):
+        image = np.full((100, 100, 3), (10, 10, 200), dtype=np.uint8)
+        image[40:55, 28:30] = (200, 30, 30)
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text('thresholds', '{"brazing_rate_min":85,"defect_width_max":20,'
+                                      '"defect_size_min":0.1,"edge_distance_min":0.1}')
+        path = os.path.join(welding_analyzer.app.config['UPLOAD_FOLDER'], 'simulated-ring.png')
+        Image.fromarray(image).save(path, pnginfo=metadata)
+        geometry = {'mode': 'ring', 'sample': {'x': 0, 'y': 0, 'w': 100, 'h': 100},
+                    'weld': [{'x': 5, 'y': 5, 'w': 90, 'h': 90},
+                             {'x': 30, 'y': 30, 'w': 40, 'h': 40}]}
+        result = self.client.post('/analyze', json={'filepath': path, 'regions': geometry})
+        self.assertEqual(result.status_code, 200)
+        self.assertFalse(result.get_json()['condition_3'])
+
+    def test_ring_simulation_uses_weld_and_all_remaining_pixels(self):
+        uploaded = self.upload_tiff().get_json()
+        geometry = {'mode': 'ring', 'sample': {'x': 2, 'y': 2, 'w': 36, 'h': 36},
+                    'weld': [{'x': 5, 'y': 5, 'w': 30, 'h': 30},
+                             {'x': 15, 'y': 15, 'w': 10, 'h': 10}]}
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], geometry).status_code, 200)
+        created = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': geometry, 'name': 'ring'
+        }).get_json()
+        expected = np.zeros((40, 40), dtype=bool)
+        expected[5:35, 5:35] = True
+        expected[15:25, 15:25] = False
+
+        def weld(image, mask):
+            np.testing.assert_array_equal(mask, expected)
+            return image.copy(), 90.0
+
+        def background(image, mask):
+            np.testing.assert_array_equal(mask, ~expected)
+            return image.copy(), 80.0
+
+        with patch.object(welding_analyzer, 'simulate_weld', side_effect=weld), \
+             patch.object(welding_analyzer, 'generate_background', side_effect=background):
+            response = self.client.post('/simulate', json={'layer': 'SP', 'reference_id': created['id']})
+        self.assertEqual(response.status_code, 200, response.get_json())
+
     def test_simulation_rejects_unknown_layer(self):
         response = self.client.post('/simulate', json={
             'layer': 'unknown',
