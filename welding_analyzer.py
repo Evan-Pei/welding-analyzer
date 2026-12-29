@@ -891,6 +891,10 @@ def index():
                 return inside;
             }
 
+            function polygonFor(key) {
+                return key === 'sample' ? sampleRegion : regions[key];
+            }
+
             canvas.onpointerdown = e => {
                 if (!img || e.button !== 0 || e.detail > 1) return;
                 const p = mousePoint(e);
@@ -902,12 +906,19 @@ def index():
                     updateRegionButtons();
                     return;
                 }
-                for (let i = regions.length - 1; i >= 0; i--) {
-                    if (!regions[i]) continue;
-                    const points = regions[i].points;
-                    const index = points.findIndex(v => Math.hypot(v.x-p.x, v.y-p.y) <= 10/displayScale);
-                    if (index >= 0 || containsPoint(points, p)) {
-                        drag = {region: i, index, last: p};
+                const targets = [...regions.map((poly, i) => [poly, i]), ...(sampleRegion ? [[sampleRegion, 'sample']] : [])]
+                    .filter(([poly]) => poly);
+                for (const [poly, key] of targets) {
+                    const index = poly.points.findIndex(v => Math.hypot(v.x-p.x, v.y-p.y) <= 10/displayScale);
+                    if (index >= 0) {
+                        drag = {region: key, index, last: p};
+                        canvas.setPointerCapture(e.pointerId);
+                        return;
+                    }
+                }
+                for (const [poly, key] of targets) {
+                    if (containsPoint(poly.points, p)) {
+                        drag = {region: key, index: -1, last: p};
                         canvas.setPointerCapture(e.pointerId);
                         return;
                     }
@@ -917,7 +928,7 @@ def index():
             canvas.onpointermove = e => {
                 if (!drag) return;
                 regionRevision++;
-                const p = mousePoint(e), points = regions[drag.region].points;
+                const p = mousePoint(e), points = polygonFor(drag.region).points;
                 if (drag.index >= 0) {
                     points[drag.index] = {x: Math.max(0, Math.min(img.width, p.x)),
                                           y: Math.max(0, Math.min(img.height, p.y))};
@@ -940,30 +951,31 @@ def index():
             canvas.ondblclick = e => {
                 if (!img || boundaryDraft) return;
                 const p = mousePoint(e);
-                for (let r = 0; r < regions.length; r++) {
-                    if (!regions[r]) continue;
-                    const index = regions[r].points.findIndex(v => Math.hypot(v.x-p.x, v.y-p.y) <= 10/displayScale);
+                const targets = [...regions.map((poly, i) => [poly, i]), ...(sampleRegion ? [[sampleRegion, 'sample']] : [])]
+                    .filter(([poly]) => poly);
+                for (const [poly, key] of targets) {
+                    const index = poly.points.findIndex(v => Math.hypot(v.x-p.x, v.y-p.y) <= 10/displayScale);
                     if (index < 0) continue;
-                    if (regions[r].points.length <= 3) {
+                    if (poly.points.length <= 3) {
                         alert('每條線至少需要 3 個端點');
                         return;
                     }
-                    regions[r].points.splice(index, 1);
+                    poly.points.splice(index, 1);
                     regionRevision++;
                     drawCanvas();
                     saveRects();
                     return;
                 }
                 let closest = null;
-                regions.forEach((region, r) => { if (!region) return; region.points.forEach((a, i) => {
-                    const projection = segmentProjection(p, a, region.points[(i+1) % region.points.length]);
+                for (const [poly, key] of targets) poly.points.forEach((a, i) => {
+                    const projection = segmentProjection(p, a, poly.points[(i+1) % poly.points.length]);
                     if (projection.t > 0.01 && projection.t < 0.99 &&
                         projection.distance <= 10/displayScale && (!closest || projection.distance < closest.distance)) {
-                        closest = {...projection, r, i};
+                        closest = {...projection, key, i, poly};
                     }
-                }); });
+                });
                 if (closest) {
-                    regions[closest.r].points.splice(closest.i + 1, 0, {x: closest.x, y: closest.y});
+                    closest.poly.points.splice(closest.i + 1, 0, {x: closest.x, y: closest.y});
                     drawCanvas();
                     regionRevision++;
                     saveRects();
