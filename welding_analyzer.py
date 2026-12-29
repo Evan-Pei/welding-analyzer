@@ -1565,8 +1565,14 @@ def adjust_weld_warm_area(original, generated, selected, rng):
         if excess:
             remaining = np.flatnonzero(current_warm & reference_warm)
             changed = rng.choice(remaining, excess, replace=False)
+            pool_mask = selected & ~warm_pixel_mask(original)
+            if not pool_mask.any():
+                pool_mask = ~warm_pixel_mask(original)
+            if not pool_mask.any():
+                raise ValueError('圖面沒有可用的非紅橘色，無法縮小紅橘面積')
+            pool = np.flatnonzero(pool_mask.reshape(-1))
             pixels = output.reshape(-1, 3)
-            pixels[changed, 1] = pixels[changed, 0]
+            pixels[changed] = original.reshape(-1, 3)[rng.choice(pool, excess, replace=len(pool) < excess)]
     elif current_count < target:
         candidates = np.flatnonzero(reference_warm & ~current_warm)
         changed = rng.choice(candidates, target - current_count, replace=False)
@@ -1589,133 +1595,82 @@ def near_contour(pixels, threshold=48, radius=2):
         edge = grown
     return edge
 
-def generate_region(original, mask, is_weld, rng=None):
+def generate_region(original, mask, is_weld, rng=None, target_difference=None):
     if not mask.any():
         return original.copy(), None
     rng = rng if rng is not None else np.random.default_rng()
     lower, upper = (85, 95) if is_weld else (70, 90)
-    for protection in ((48, 2), (96, 1), (256, 0)):
-        generated, similarity = _generate_region_once(original, mask, is_weld, rng, protection)
-        if lower <= similarity <= upper:
+    if target_difference is None:
+        target_difference = rng.uniform(0.052, 0.058) if is_weld else 0.9 * rng.uniform(0.16, 0.25)
+    for _ in range(8):
+        generated, similarity = _relocate_region(original, mask, rng, target_difference)
+        if generated is not None and lower <= similarity <= upper:
             return generated, similarity
-    raise ValueError(f'無法產生符合 {lower}～{upper}% RGB 近似度的區域')
+    raise ValueError(f'無法在不產生新顏色的前提下，產生符合 {lower}～{upper}% RGB 近似度的區域')
 
-def _generate_region_once(original, mask, is_weld, rng, protection):
+def _relocate_region(original, mask, rng, target_difference):
     height, width = original.shape[:2]
     grid_height, grid_width = max(2, min(16, height // 32)), max(2, min(16, width // 32))
     noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
     field = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
+    offsets = (field.astype(np.float64) - 127.5) / 127.5
     ys, xs = np.nonzero(mask)
-    max_shift = 1
-    dx = np.rint((field[ys, xs, 0].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
-    dy = np.rint((field[ys, xs, 1].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
-    source_x = np.clip(xs + dx, 0, width - 1)
-    source_y = np.clip(ys + dy, 0, height - 1)
-    valid = mask[source_y, source_x]
-    source_x = np.where(valid, source_x, xs)
-    source_y = np.where(valid, source_y, ys)
+    frozen_map = near_contour(original)
+    frozen = frozen_map[ys, xs]
+    score = field[ys, xs, 2].astype(np.int16)
     source = original[ys, xs].astype(np.int16)
-    warped = original[source_y, source_x].astype(np.int16)
-    warp_difference = warped - source
-    target = rng.uniform(0.052, 0.058) if is_weld else 0.9 * rng.uniform(0.16, 0.25)
-    budget = target * 255 * source.size
-    score = field[ys, xs, 2]
-    frozen = near_contour(original, *protection)[ys, xs]
-    eligible = np.any(warp_difference != 0, axis=1) & ~frozen
-    lo, hi = -1, 255
-    while hi - lo > 1:
-        threshold = (lo + hi) // 2
-        chosen = eligible & (score > threshold)
-        if (chosen.sum() <= len(source) * (0.55 if is_weld else 0.40) and
-                np.abs(warp_difference[chosen]).sum() <= budget * 0.80):
-            hi = threshold
-        else:
-            lo = threshold
-    chosen = eligible & (score > hi)
-    difference = np.zeros_like(source)
-    difference[chosen] = warp_difference[chosen]
-    free = ~chosen & ~frozen
-    remaining = source[free]
-    if is_weld:
-        lighten = remaining.mean(axis=1, keepdims=True) <= 127
-        red, green, blue = remaining[:, 0], remaining[:, 1], remaining[:, 2]
-        near_orange = ((red > green) & (green > blue) & (red - blue >= 50) &
-                       (5 * (green - blue) >= red - blue))
-        chroma = red - np.minimum(green, blue)
-        near_red = ((red > green) & (red > blue) & (chroma >= 50) &
-                    (4 * np.abs(green - blue) <= chroma))
-        lighten &= ~(near_orange | near_red)[:, None]
-        darker_or_brighter = np.clip(np.where(remaining > 127, -remaining, 255 - remaining), -64, 64)
-        texture = np.where(lighten, 255 - remaining, darker_or_brighter)
-    else:
-        minimum = 110 + score[:, None].astype(np.int16) // 16
-        texture = minimum[free] * np.where(remaining <= 127, 1, -1)
-    warp_cost = np.abs(difference[chosen]).sum()
-    low, high = 0.0, 1.0
-    best_error = float('inf')
-    best_delta = None
-    for _ in range(24):
-        factor = (low + high) / 2
-        delta = np.rint(texture * factor).astype(np.int16)
-        cost = warp_cost + np.abs(delta).sum()
-        if abs(cost - budget) < best_error:
-            best_error = abs(cost - budget)
-            best_delta = delta.copy()
-        if cost < budget:
-            low = factor
-        else:
-            high = factor
-    difference[free] = best_delta
+    best_pixels, best_error = None, float('inf')
+    radii = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
+    for radius in radii:
+        sx0 = np.clip(xs + np.rint(offsets[ys, xs, 0] * radius).astype(int), 0, width - 1)
+        sy0 = np.clip(ys + np.rint(offsets[ys, xs, 1] * radius).astype(int), 0, height - 1)
+        movable = mask[sy0, sx0] & ~frozen & ~frozen_map[sy0, sx0]
+
+        def evaluate(threshold):
+            move = movable & (score > threshold)
+            sx = np.where(move, sx0, xs)
+            sy = np.where(move, sy0, ys)
+            difference = np.abs(original[sy, sx].astype(np.int16) - source).mean() / 255
+            return difference, sx, sy
+
+        low, high = -1, 255
+        while high - low > 1:
+            middle = (low + high) // 2
+            if evaluate(middle)[0] > target_difference:
+                low = middle
+            else:
+                high = middle
+        for threshold in (low, high):
+            difference, sx, sy = evaluate(threshold)
+            if abs(difference - target_difference) < best_error:
+                best_error, best_pixels = abs(difference - target_difference), (sx, sy)
+    if best_pixels is None:
+        return None, None
+    sx, sy = best_pixels
     generated = original.copy()
-    generated[ys, xs] = np.clip(source + difference, 0, 255).astype(np.uint8)
+    generated[ys, xs] = original[sy, sx]
     return generated, rgb_similarity(original[mask], generated[mask])
 
-def generate_weld(original, selected, rng=None):
-    return generate_region(original, selected, True, rng)
 
-def adjust_weld_similarity(original, generated, selected):
-    source = original[selected].astype(np.int16)
-    current = generated[selected].astype(np.int16)
-    if rgb_similarity(source, current) <= 95:
-        return generated
-    warm = warm_pixel_mask(current)
-    direction = np.where(source.mean(axis=1, keepdims=True) <= 127, 1, -1)
-    target_cost = 0.054 * source.size * 255
-    low, high = 0, 255
-    best = None
-    best_error = float('inf')
-    while low <= high:
-        shift = (low + high) // 2
-        pixels = np.clip(current + direction * shift, 0, 255)
-        invalid = warm_pixel_mask(pixels) != warm
-        alternate = np.clip(current[invalid] - direction[invalid] * shift, 0, 255)
-        invalid_alternate = warm_pixel_mask(alternate) != warm[invalid]
-        alternate[invalid_alternate] = current[invalid][invalid_alternate]
-        pixels[invalid] = alternate
-        cost = np.abs(pixels - source).sum()
-        if cost >= 0.05 * source.size * 255 and abs(cost - target_cost) < best_error:
-            best, best_error = pixels.copy(), abs(cost - target_cost)
-        if cost < target_cost:
-            low = shift + 1
-        else:
-            high = shift - 1
-    if best is None:
-        return generated
-    result = generated.copy()
-    result[selected] = best.astype(np.uint8)
-    return result
+def generate_weld(original, selected, rng=None, target_difference=None):
+    return generate_region(original, selected, True, rng, target_difference)
 
 def simulate_weld(original, selected, rng=None):
     if not selected.any():
         raise ValueError('焊接區域沒有像素')
     rng = rng if rng is not None else np.random.default_rng()
+    target = rng.uniform(0.052, 0.058)
     for _ in range(12):
-        generated, _ = generate_weld(original, selected, rng)
+        try:
+            generated, _ = generate_weld(original, selected, rng, target)
+        except ValueError:
+            target = min(0.2, target + 0.005)
+            continue
         generated = adjust_weld_warm_area(original, generated, selected, rng)
-        generated = adjust_weld_similarity(original, generated, selected)
         similarity = rgb_similarity(original[selected], generated[selected])
         if 85 <= similarity <= 95:
             return generated, similarity
+        target = min(0.2, max(0.03, target + (similarity - 90) / 200))
     raise ValueError('無法同時縮小焊接區紅橘面積及維持 85～95% RGB 近似度')
 
 def generate_background(original, mask):
