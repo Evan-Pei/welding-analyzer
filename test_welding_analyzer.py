@@ -408,7 +408,7 @@ class ImageWorkflowTests(unittest.TestCase):
         selected = np.zeros((60, 120), dtype=bool)
         selected[10:50, :] = True
         for _ in range(10):
-            generated, similarity = welding_analyzer.generate_weld(original, selected)
+            generated, similarity = welding_analyzer.simulate_weld(original, selected)
             measured = 100 * (1 - np.abs(
                 original[selected].astype(float) - generated[selected].astype(float)).mean() / 255)
             self.assertAlmostEqual(similarity, measured)
