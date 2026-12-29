@@ -1572,6 +1572,22 @@ def adjust_weld_warm_area(original, generated, selected, rng):
         output.reshape(-1, 3)[changed] = original.reshape(-1, 3)[changed]
     return output
 
+def near_contour(pixels, threshold=48, radius=2):
+    luma = pixels.astype(np.int16).mean(axis=2)
+    edge = np.zeros(luma.shape, dtype=bool)
+    edge[:, 1:] |= np.abs(luma[:, 1:] - luma[:, :-1]) >= threshold
+    edge[:, :-1] |= np.abs(luma[:, 1:] - luma[:, :-1]) >= threshold
+    edge[1:, :] |= np.abs(luma[1:, :] - luma[:-1, :]) >= threshold
+    edge[:-1, :] |= np.abs(luma[1:, :] - luma[:-1, :]) >= threshold
+    for _ in range(radius):
+        grown = edge.copy()
+        grown[1:, :] |= edge[:-1, :]
+        grown[:-1, :] |= edge[1:, :]
+        grown[:, 1:] |= edge[:, :-1]
+        grown[:, :-1] |= edge[:, 1:]
+        edge = grown
+    return edge
+
 def generate_region(original, mask, is_weld, rng=None):
     if not mask.any():
         return original.copy(), None
@@ -1581,7 +1597,7 @@ def generate_region(original, mask, is_weld, rng=None):
     noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
     field = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
     ys, xs = np.nonzero(mask)
-    max_shift = max(2, min(80, round(max(height, width) * 0.16)))
+    max_shift = 1
     dx = np.rint((field[ys, xs, 0].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
     dy = np.rint((field[ys, xs, 1].astype(np.int16) - 127.5) * max_shift / 127.5).astype(int)
     source_x = np.clip(xs + dx, 0, width - 1)
@@ -1595,7 +1611,8 @@ def generate_region(original, mask, is_weld, rng=None):
     target = rng.uniform(0.052, 0.058) if is_weld else 0.9 * rng.uniform(0.16, 0.25)
     budget = target * 255 * source.size
     score = field[ys, xs, 2]
-    eligible = np.any(warp_difference != 0, axis=1)
+    frozen = near_contour(original)[ys, xs]
+    eligible = np.any(warp_difference != 0, axis=1) & ~frozen
     lo, hi = -1, 255
     while hi - lo > 1:
         threshold = (lo + hi) // 2
@@ -1608,7 +1625,8 @@ def generate_region(original, mask, is_weld, rng=None):
     chosen = eligible & (score > hi)
     difference = np.zeros_like(source)
     difference[chosen] = warp_difference[chosen]
-    remaining = source[~chosen]
+    free = ~chosen & ~frozen
+    remaining = source[free]
     if is_weld:
         lighten = remaining.mean(axis=1, keepdims=True) <= 127
         red, green, blue = remaining[:, 0], remaining[:, 1], remaining[:, 2]
@@ -1621,7 +1639,7 @@ def generate_region(original, mask, is_weld, rng=None):
         texture = np.where(lighten, 255 - remaining, -remaining)
     else:
         minimum = 110 + score[:, None].astype(np.int16) // 16
-        texture = minimum[~chosen] * np.where(remaining <= 127, 1, -1)
+        texture = minimum[free] * np.where(remaining <= 127, 1, -1)
     warp_cost = np.abs(difference[chosen]).sum()
     low, high = 0.0, 1.0
     best_error = float('inf')
@@ -1637,7 +1655,7 @@ def generate_region(original, mask, is_weld, rng=None):
             low = factor
         else:
             high = factor
-    difference[~chosen] = best_delta
+    difference[free] = best_delta
     generated = original.copy()
     generated[ys, xs] = np.clip(source + difference, 0, 255).astype(np.uint8)
     similarity = rgb_similarity(original[mask], generated[mask])

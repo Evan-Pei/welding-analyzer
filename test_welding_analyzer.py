@@ -579,9 +579,9 @@ class ImageWorkflowTests(unittest.TestCase):
             second, _ = welding_analyzer.generate_region(
                 original, mask, is_weld, np.random.default_rng(43))
             difference = np.abs(output.astype(int) - original.astype(int))
-            self.assertGreater(np.count_nonzero((difference.max(axis=2) > 64) & mask), 100)
-            changed_shape = (np.argmax(original, axis=2) != np.argmax(output, axis=2)) & mask
-            self.assertGreater(np.count_nonzero(changed_shape), 500 if is_weld else 1250)
+            self.assertGreater(np.count_nonzero((difference.max(axis=2) > 0) & mask), 100)
+            contour = welding_analyzer.near_contour(original) & mask
+            self.assertTrue(np.array_equal(output[contour], original[contour]))
             self.assertFalse(np.array_equal(output[mask], second[mask]))
             self.assertTrue(np.array_equal(output[~mask], original[~mask]))
             self.assertAlmostEqual(similarity, welding_analyzer.rgb_similarity(original[mask], output[mask]))
@@ -590,7 +590,9 @@ class ImageWorkflowTests(unittest.TestCase):
 
     def test_background_variation_is_ninety_percent_of_previous_target(self):
         image_rng = np.random.default_rng(99)
-        original = image_rng.integers(0, 256, (96, 128, 3), dtype=np.uint8)
+        rows, cols = np.indices((96, 128))
+        original = np.stack([cols * 2, rows * 2, (rows + cols) % 256], axis=2).astype(np.uint8)
+        original = np.clip(original.astype(int) + image_rng.integers(0, 3, original.shape), 0, 255).astype(np.uint8)
         mask = np.ones(original.shape[:2], dtype=bool)
         for seed in range(10):
             expected_rng = np.random.default_rng(seed)
