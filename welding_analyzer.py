@@ -374,11 +374,11 @@ def index():
                             drag = null;
                             currentAnalysis = null;
                             analysisDirty = false;
-                            const hasSavedRects = loadRects();
-                            setupCanvas(null, hasSavedRects && regions.length === 0);
+                            loadRects();
+                            resetToDefaults();
+                            setupCanvas();
                             drawCanvas();
                             saveRects();
-                            loadSavedAnalysis('已加載圖片，調整兩個選取區域後點擊分析');
                         };
                         imgObj.onerror = () => alert('圖片載入失敗，請確認檔案格式正確');
                         imgObj.src = d.preview_url;
@@ -572,7 +572,7 @@ def index():
                 document.getElementById('weldMode').value = weldMode;
                 document.getElementById('weldMode').disabled = !ready || drawing;
                 document.getElementById('deleteRegionsBtn').disabled = !ready || drawing || (!regions.length && !sampleRegion);
-                document.getElementById('restoreRegionsBtn').disabled = !ready || drawing || weldMode !== 'legacy' || regions.length === 2;
+                document.getElementById('restoreRegionsBtn').disabled = !ready || drawing || regionsReady();
                 document.getElementById('drawSampleBtn').disabled = !ready || drawing || weldMode === 'legacy';
                 document.getElementById('drawWeld1Btn').disabled = !ready || drawing || weldMode === 'legacy';
                 document.getElementById('drawWeld2Btn').disabled = !ready || drawing || !regions[0] || !['separate', 'ring'].includes(weldMode);
@@ -606,8 +606,13 @@ def index():
                 regions = [];
                 sampleRegion = null;
                 invalidateRegions();
-                if (weldMode === 'legacy') setupCanvas();
-                else { saveRects(); drawCanvas(); updateRegionButtons(); }
+                if (img) {
+                    resetToDefaults();
+                    setupCanvas();
+                } else {
+                    saveRects();
+                    updateRegionButtons();
+                }
             }
 
             function startBoundary(target) {
@@ -656,10 +661,33 @@ def index():
             }
 
             function restoreRegions() {
-                if (!img || regions.length === 2) return;
+                if (!img || regionsReady()) return;
                 regionRevision++;
+                resetToDefaults();
                 setupCanvas();
                 document.getElementById('results').textContent = '框選框已重新建立，請調整後重新分析';
+            }
+
+            function defaultGeometry() {
+                const w = img.width, h = img.height;
+                const rect = (x0, y0, x1, y1) => toPolygon({x: w * x0, y: h * y0, w: w * (x1 - x0), h: h * (y1 - y0)});
+                const sample = rect(0.02, 0.02, 0.98, 0.98);
+                if (weldMode === 'single') return {weld: [rect(0.25, 0.25, 0.75, 0.75)], sample};
+                if (weldMode === 'separate') return {weld: [rect(0.08, 0.25, 0.45, 0.75), rect(0.55, 0.25, 0.92, 0.75)], sample};
+                if (weldMode === 'ring') return {weld: [rect(0.15, 0.15, 0.85, 0.85), rect(0.35, 0.35, 0.65, 0.65)], sample};
+                return {weld: [rect(0.05, 0.2, 0.45, 0.8), rect(0.55, 0.2, 0.95, 0.8)], sample: null};
+            }
+
+            function resetToDefaults() {
+                const geometry = defaultGeometry();
+                regions = geometry.weld;
+                sampleRegion = geometry.sample;
+            }
+
+            function validPolygon(region) {
+                return !!region && Array.isArray(region.points) && region.points.length >= 3 &&
+                    region.points.every(p => Number.isFinite(p.x) && Number.isFinite(p.y) &&
+                        p.x >= 0 && p.y >= 0 && p.x <= img.width && p.y <= img.height);
             }
 
             function setupCanvas(referenceRegions = null, preserveEmpty = false) {
@@ -668,15 +696,10 @@ def index():
                     sampleRegion = Array.isArray(referenceRegions) ? null : toPolygon(referenceRegions.sample);
                     regions = (Array.isArray(referenceRegions) ? referenceRegions : referenceRegions.weld).map(toPolygon);
                 }
-                if (weldMode === 'legacy' && !(preserveEmpty && regions.length === 0) && (regions.length !== 2 || regions.some(r =>
-                    !Array.isArray(r.points) || r.points.length < 3 ||
-                    r.points.some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y) ||
-                                       p.x < 0 || p.y < 0 || p.x > img.width || p.y > img.height)))) {
-                    regions = [
-                        {x: img.width * 0.05, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6},
-                        {x: img.width * 0.55, y: img.height * 0.2, w: img.width * 0.4, h: img.height * 0.6}
-                    ].map(toPolygon);
-                }
+                const expected = weldMode === 'single' ? 1 : 2;
+                const invalid = regions.length !== expected || !regions.every(validPolygon) ||
+                    (weldMode !== 'legacy' && !validPolygon(sampleRegion));
+                if (!(preserveEmpty && regions.length === 0) && invalid) resetToDefaults();
                 saveRects();
                 updateRegionButtons();
                 fitImage();
