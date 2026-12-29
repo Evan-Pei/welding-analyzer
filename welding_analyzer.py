@@ -206,9 +206,15 @@ def index():
                 <input type="file" id="fileInput" accept="image/png,image/jpeg,image/bmp,image/tiff,.tif,.tiff">
                 <button onclick="uploadImage()">上傳圖片</button>
                 <button onclick="createReference()" id="referenceBtn" disabled>建立參考圖面</button>
+                <button onclick="createReference()" id="referenceBtn" disabled>建立參考圖面（另存新檔）</button>
+                <button onclick="overwriteReference()" id="overwriteReferenceBtn" disabled>覆蓋原紀錄</button>
                 <label for="referenceSelect">參考紀錄:</label>
                 <select id="referenceSelect" disabled></select>
-                <button onclick="loadReference()" id="loadReferenceBtn" disabled>讀取紀錄</button>
+                <button onclick="loadReference()" id="loadReferenceBtn" disabled>讀取程式內紀錄</button>
+                <button onclick="chooseReferenceFolder()" id="importReferenceBtn">讀取記錄</button>
+                <input type="file" id="folderInput" webkitdirectory multiple accept=".png" hidden>
+                <select id="importSelect" hidden></select>
+                <button onclick="importReference()" id="importFileBtn" hidden>讀取所選檔案</button>
                 <button onclick="simulateImage()" id="simulateBtn" disabled>模擬出圖</button>
                 <button onclick="showReferenceResults()" id="viewReferenceBtn">查看參考資料</button>
                 <button onclick="analyzeImage()" id="analyzeBtn" disabled>分析</button>
@@ -262,6 +268,7 @@ def index():
             let regionRevision = 0;
             let imageLoadRevision = 0;
             let referenceListRevision = 0;
+            let loadedSource = null;
             const viewport = document.getElementById('viewport');
             const params = new URLSearchParams(window.location.search);
             const simulationFile = params.get('simulation');
@@ -274,7 +281,7 @@ def index():
                 const simulationToolbar = document.getElementById('simulationToolbar');
                 simulationToolbar.appendChild(document.querySelector('.canvas-tools'));
                 simulationToolbar.appendChild(document.getElementById('analyzeBtn'));
-                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'simulateBtn', 'viewReferenceBtn', 'referenceSelect', 'loadReferenceBtn']) {
+                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'overwriteReferenceBtn', 'importReferenceBtn', 'simulateBtn', 'viewReferenceBtn', 'referenceSelect', 'loadReferenceBtn']) {
                     document.getElementById(id).disabled = true;
                 }
                 document.querySelector('button[onclick="uploadImage()"]').disabled = true;
@@ -370,6 +377,7 @@ def index():
                             regionRevision++;
                             filepath = d.filepath;
                             img = imgObj;
+                            loadedSource = null;
                             boundaryDraft = null;
                             drag = null;
                             currentAnalysis = null;
@@ -427,6 +435,24 @@ def index():
                     });
             }
 
+            function applyLoadedRecord(d, image, source) {
+                regionRevision++;
+                filepath = d.filepath;
+                img = image;
+                boundaryDraft = null;
+                drag = null;
+                currentAnalysis = d.analysis;
+                analysisDirty = false;
+                loadedSource = source;
+                document.getElementById('sampleId').value = d.sample_id || '';
+                document.getElementById('sampleIdDisplay').textContent = 'Sample ID: ' + (d.sample_id || 'N/A');
+                setupCanvas(d.regions);
+                saveRects();
+                if (currentAnalysis) renderAnalysis('已讀取參考紀錄：' + source.name);
+                else document.getElementById('results').textContent = '已讀取參考紀錄，尚無已存分析資料，請分析並存檔';
+                updateRegionButtons();
+            }
+
             function loadReference() {
                 const layer = document.getElementById('layerSelect').value;
                 const referenceId = document.getElementById('referenceSelect').value;
@@ -452,22 +478,96 @@ def index():
                             return;
                         }
                         if (analysisDirty && !confirm('讀取將取代目前未存檔的修改，確定繼續？')) return;
-                        regionRevision++;
-                        filepath = d.filepath;
-                        img = image;
-                        boundaryDraft = null;
-                        drag = null;
-                        currentAnalysis = d.analysis;
-                        analysisDirty = false;
-                        document.getElementById('sampleId').value = d.sample_id;
-                        document.getElementById('sampleIdDisplay').textContent = 'Sample ID: ' + (d.sample_id || 'N/A');
-                        setupCanvas(d.regions);
-                        saveRects();
-                        if (currentAnalysis) renderAnalysis('已讀取參考紀錄：' + d.name);
-                        else document.getElementById('results').textContent = '已讀取參考紀錄，尚無已存分析資料，請分析並存檔';
+                        applyLoadedRecord(d, image, {kind: 'internal', layer, id: referenceId, name: d.name});
                     };
                     image.onerror = () => alert('參考圖面載入失敗');
                     image.src = d.preview_url;
+                })
+                .catch(e => alert(e.message));
+            }
+
+            function chooseReferenceFolder() {
+                if (analysisDirty && !confirm('目前修改尚未存檔，讀取記錄會取代目前內容。繼續？')) return;
+                document.getElementById('folderInput').value = '';
+                document.getElementById('folderInput').click();
+            }
+
+            document.getElementById('folderInput').addEventListener('change', e => {
+                const files = Array.from(e.target.files).filter(file => /\.png$/i.test(file.name))
+                    .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
+                const select = document.getElementById('importSelect');
+                select.replaceChildren();
+                if (!files.length) {
+                    select.hidden = true;
+                    document.getElementById('importFileBtn').hidden = true;
+                    alert('所選資料夾中沒有 PNG 參考圖面');
+                    return;
+                }
+                for (const file of files) {
+                    const option = document.createElement('option');
+                    option.value = file.name;
+                    option.textContent = file.name;
+                    select.appendChild(option);
+                }
+                select.hidden = false;
+                document.getElementById('importFileBtn').hidden = false;
+                window.importCandidates = files;
+            });
+
+            function importReference() {
+                if (analysisDirty && !confirm('讀取將取代目前未存檔的修改，確定繼續？')) return;
+                const name = document.getElementById('importSelect').value;
+                const file = (window.importCandidates || []).find(candidate => candidate.name === name);
+                const layer = document.getElementById('layerSelect').value;
+                if (!file) { alert('請先選取資料夾中的檔案'); return; }
+                const loadRevision = ++imageLoadRevision;
+                const previousRegionRevision = regionRevision;
+                const formData = new FormData();
+                formData.append('file', file);
+                fetch(`/reference/${layer}/import`, {method: 'POST', body: formData})
+                .then(r => r.json().then(d => {
+                    if (!r.ok) throw new Error(d.error || '讀取參考圖面失敗');
+                    return d;
+                }))
+                .then(d => {
+                    const image = new Image();
+                    image.onload = () => {
+                        if (loadRevision !== imageLoadRevision || regionRevision !== previousRegionRevision) return;
+                        applyLoadedRecord(d, image, {kind: 'external', layer, name: d.name || file.name});
+                    };
+                    image.onerror = () => alert('參考圖面載入失敗');
+                    image.src = d.preview_url;
+                })
+                .catch(e => alert(e.message));
+            }
+
+            function overwriteReference() {
+                if (!loadedSource || loadedSource.kind !== 'internal') {
+                    alert('外部資料夾匯入的紀錄請使用「建立參考圖面（另存新檔）」');
+                    return;
+                }
+                const layer = document.getElementById('layerSelect').value;
+                if (layer !== loadedSource.layer) { alert('層別已變更，請切換回原層別後再覆蓋'); return; }
+                if (analysisDirty) { alert('分析結果已修改，請先存檔再覆蓋'); return; }
+                if (!currentAnalysis || !regionsReady()) { alert('請先分析並存檔後再覆蓋'); return; }
+                if (!confirm(`確定要覆蓋程式內的參考紀錄「${loadedSource.name}」？此操作無法復原。`)) return;
+                fetch(`/reference/${layer}/overwrite`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        filepath: filepath,
+                        reference_id: loadedSource.id,
+                        regions: getImageRegions(),
+                        sample_id: document.getElementById('sampleId').value.trim() || 'N/A'
+                    })
+                })
+                .then(r => r.json().then(d => {
+                    if (!r.ok) throw new Error(d.error || '覆蓋失敗');
+                    return d;
+                }))
+                .then(d => {
+                    refreshReferenceStatus(d.id);
+                    alert('已覆蓋參考紀錄：' + (d.name || loadedSource.name));
                 })
                 .catch(e => alert(e.message));
             }
@@ -580,6 +680,9 @@ def index():
                 document.getElementById('cancelBoundaryBtn').disabled = !drawing;
                 document.getElementById('analyzeBtn').disabled = !ready || drawing || !hasRegions;
                 if (!simulationFile) document.getElementById('referenceBtn').disabled = !ready || drawing || !hasRegions;
+                if (!simulationFile) document.getElementById('overwriteReferenceBtn').disabled =
+                    !(ready && !drawing && hasRegions && !analysisDirty && currentAnalysis &&
+                      loadedSource && loadedSource.kind === 'internal');
             }
 
             function regionsReady() {
@@ -1507,6 +1610,33 @@ def load_reference(layer):
                 os.unlink(created_path)
         return jsonify({"error": f"參考紀錄載入失敗: {e}"}), 400
 
+def write_reference_file(source, destination, regions, sample_id, name=None, created_at=None):
+    with Image.open(source) as image:
+        regions = validate_regions(regions, *image.size)
+        saved_analysis = read_analysis(source)
+        if saved_analysis:
+            saved_analysis = validate_analysis(saved_analysis, image.size)
+            if not regions_equal(saved_analysis['regions'], regions):
+                raise ValueError("選取區域與已存分析資料不同，請重新分析並存檔")
+        metadata = PngImagePlugin.PngInfo()
+        metadata.add_text('regions', json.dumps(regions))
+        metadata.add_text('sample_id', sample_id)
+        if name is not None:
+            metadata.add_text('reference_name', name)
+            metadata.add_text('created_at', created_at or datetime.now(timezone.utc).isoformat())
+        if saved_analysis:
+            metadata.add_text('analysis', json.dumps(saved_analysis, ensure_ascii=False))
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=app.config['REFERENCE_FOLDER'], delete=False) as temporary:
+                temporary_path = temporary.name
+                image.convert('RGB').save(temporary, format='PNG', pnginfo=metadata)
+            os.replace(temporary_path, destination)
+            temporary_path = None
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+
 @app.route('/reference', methods=['POST'])
 def create_reference():
     data = request.get_json(silent=True) or {}
@@ -1526,36 +1656,76 @@ def create_reference():
             reference_id = uuid.uuid4().hex
             destination = reference_path(layer, reference_id)
         sample_id = validate_sample_id(data.get('sample_id', ''))
-        source = analysis_source(filepath)
-        with Image.open(source) as image:
-            regions = validate_regions(data.get('regions'), *image.size)
-            saved_analysis = read_analysis(source)
-            if saved_analysis:
-                saved_analysis = validate_analysis(saved_analysis, image.size)
-                if not regions_equal(saved_analysis['regions'], regions):
-                    return jsonify({"error": "選取區域與已存分析資料不同，請重新分析並存檔"}), 400
-            metadata = PngImagePlugin.PngInfo()
-            metadata.add_text('regions', json.dumps(regions))
-            metadata.add_text('sample_id', sample_id)
-            if name is not None:
-                metadata.add_text('reference_name', name)
-                metadata.add_text('created_at', datetime.now(timezone.utc).isoformat())
-            if saved_analysis:
-                metadata.add_text('analysis', json.dumps(saved_analysis, ensure_ascii=False))
-            temporary_path = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=app.config['REFERENCE_FOLDER'], delete=False) as temporary:
-                    temporary_path = temporary.name
-                    image.convert('RGB').save(temporary, format='PNG', pnginfo=metadata)
-                os.replace(temporary_path, destination)
-                temporary_path = None
-            finally:
-                if temporary_path and os.path.exists(temporary_path):
-                    os.unlink(temporary_path)
+        write_reference_file(analysis_source(filepath), destination, data.get('regions'), sample_id, name)
         return jsonify({"message": "參考圖面已建立", "layer": layer,
                         "id": reference_id or 'legacy', "name": name})
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"建立參考圖面失敗: {e}"}), 400
+
+@app.route('/reference/<layer>/overwrite', methods=['POST'])
+def overwrite_reference(layer):
+    data = request.get_json(silent=True) or {}
+    reference_id = data.get('reference_id')
+    path = reference_path(layer, reference_id)
+    if reference_id is None or not path:
+        return jsonify({"error": "層別或參考紀錄 ID 無效"}), 400
+    if not os.path.isfile(path):
+        return jsonify({"error": "參考紀錄不存在"}), 404
+    try:
+        sample_id = validate_sample_id(data.get('sample_id', ''))
+        with Image.open(path) as existing:
+            name = existing.info.get('reference_name')
+            created_at = existing.info.get('created_at')
+        write_reference_file(analysis_source(data.get('filepath', '')), path, data.get('regions'),
+                             sample_id, name, created_at)
+        return jsonify({"message": "參考紀錄已覆蓋", "layer": layer, "id": reference_id, "name": name})
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return jsonify({"error": f"覆蓋參考紀錄失敗: {e}"}), 400
+
+@app.route('/reference/<layer>/import', methods=['POST'])
+def import_reference(layer):
+    if not reference_path(layer):
+        return jsonify({"error": "不支持的層別"}), 400
+    file = request.files.get('file')
+    if not file:
+        return jsonify({"error": "請選擇參考圖面檔案"}), 400
+    temporary_path = None
+    created_paths = []
+    try:
+        data = file.read()
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != 'PNG':
+                raise ValueError('請選擇本程式儲存的參考圖面 PNG')
+            regions = validate_regions(json.loads(image.info['regions']), *image.size)
+            sample_id = validate_sample_id(image.info.get('sample_id', ''))
+            analysis = (validate_analysis(json.loads(image.info['analysis']), image.size)
+                        if 'analysis' in image.info else None)
+            if analysis and not regions_equal(analysis['regions'], regions):
+                raise ValueError('參考圖面的框選位置與分析資料不一致')
+            name = image.info.get('reference_name', '')
+            created_at = image.info.get('created_at', '')
+        filename = f'imported-reference-{uuid.uuid4().hex}.png'
+        destination = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        with tempfile.NamedTemporaryFile(dir=app.config['UPLOAD_FOLDER'], delete=False) as temporary:
+            temporary_path = temporary.name
+            temporary.write(data)
+        os.replace(temporary_path, destination)
+        temporary_path = None
+        created_paths.append(destination)
+        if analysis:
+            with open(destination + '.analysis.json', 'x', encoding='utf-8') as target:
+                created_paths.append(destination + '.analysis.json')
+                json.dump(analysis, target, ensure_ascii=False, allow_nan=False)
+        return jsonify({"filepath": destination, "preview_url": f'/preview/{filename}',
+                        "regions": regions, "analysis": analysis, "sample_id": sample_id,
+                        "name": name, "created_at": created_at})
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+        for created_path in created_paths:
+            if os.path.isfile(created_path):
+                os.unlink(created_path)
+        return jsonify({"error": f"讀取參考圖面失敗: {e}"}), 400
 
 def rgb_similarity(original, generated):
     difference = np.abs(original.astype(np.int16) - generated.astype(np.int16)).mean()

@@ -757,6 +757,58 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertIn('尚未保存判定門檻', result.get_json()['error'])
 
 
+    def test_import_reads_external_png_and_overwrite_updates_only_its_record(self):
+        uploaded = self.upload_large_texture().get_json()
+        regions = [{'x': 10, 'y': 10, 'w': 80, 'h': 180},
+                   {'x': 110, 'y': 10, 'w': 80, 'h': 180}]
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], regions).status_code, 200)
+        record_a = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions,
+            'name': 'A', 'sample_id': 'S-A'}).get_json()['id']
+        self.assertEqual(self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions,
+            'name': 'B', 'sample_id': 'S-B'}).status_code, 200)
+        with open(welding_analyzer.reference_path('SP', record_a), 'rb') as source:
+            png_bytes = source.read()
+        imported = self.client.post('/reference/SP/import', data={
+            'file': (io.BytesIO(png_bytes), 'A.png')}, content_type='multipart/form-data')
+        self.assertEqual(imported.status_code, 200, imported.get_json())
+        data = imported.get_json()
+        self.assertEqual(data['regions'], regions)
+        self.assertEqual((data['name'], data['sample_id']), ('A', 'S-A'))
+        self.assertIsNotNone(data['analysis'])
+        self.assertTrue(os.path.isfile(data['filepath']))
+        self.assertEqual(self.client.get('/analysis-data', query_string={'filepath': data['filepath']}).get_json()['analysis'],
+                         data['analysis'])
+        not_png = self.client.post('/reference/SP/import', data={
+            'file': (io.BytesIO(b'not an image'), 'bad.png')}, content_type='multipart/form-data')
+        self.assertEqual(not_png.status_code, 400)
+        plain = io.BytesIO()
+        Image.new('RGB', (20, 20)).save(plain, format='PNG')
+        plain.seek(0)
+        no_metadata = self.client.post('/reference/SP/import', data={
+            'file': (plain, 'plain.png')}, content_type='multipart/form-data')
+        self.assertEqual(no_metadata.status_code, 400)
+
+        loaded = self.client.post('/reference/SP/load', json={'reference_id': record_a}).get_json()
+        edited = dict(loaded['analysis'], edited=dict(loaded['analysis']['edited'], normal_percentage=77.0))
+        self.assertEqual(self.client.post('/analysis-data', json={
+            'filepath': loaded['filepath'], 'analysis': edited}).status_code, 200)
+        before = self.client.get('/reference/SP', query_string={'id': record_a}).get_json()
+        overwritten = self.client.post('/reference/SP/overwrite', json={
+            'filepath': loaded['filepath'], 'reference_id': record_a, 'regions': regions, 'sample_id': 'S-NEW'})
+        self.assertEqual(overwritten.status_code, 200, overwritten.get_json())
+        record = self.client.get('/reference/SP', query_string={'id': record_a}).get_json()
+        self.assertEqual((record['name'], record['sample_id']), ('A', 'S-NEW'))
+        self.assertEqual(record['created_at'], before['created_at'])
+        self.assertEqual(record['analysis']['edited']['normal_percentage'], 77.0)
+        others = {r['name']: r for r in self.client.get('/reference/SP').get_json()['records']}
+        self.assertEqual(others['B']['sample_id'], 'S-B')
+        self.assertEqual(self.client.post('/reference/SP/overwrite', json={
+            'filepath': loaded['filepath'], 'reference_id': 'a' * 32, 'regions': regions}).status_code, 404)
+        self.assertEqual(self.client.post('/reference/SP/overwrite', json={
+            'filepath': loaded['filepath'], 'reference_id': 'SP.png', 'regions': regions}).status_code, 400)
+
     def test_storage_folders_do_not_depend_on_start_directory(self):
         module_dir = os.path.dirname(os.path.abspath(welding_analyzer.__file__))
         with tempfile.TemporaryDirectory() as other_dir:
