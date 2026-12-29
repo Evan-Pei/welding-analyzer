@@ -7,6 +7,7 @@ import os
 import tempfile
 import traceback
 import uuid
+from datetime import datetime, timezone
 
 import numpy as np
 from flask import Flask, request, jsonify, send_file, send_from_directory
@@ -204,6 +205,9 @@ def index():
                 <input type="file" id="fileInput" accept="image/png,image/jpeg,image/bmp,image/tiff,.tif,.tiff">
                 <button onclick="uploadImage()">上傳圖片</button>
                 <button onclick="createReference()" id="referenceBtn" disabled>建立參考圖面</button>
+                <label for="referenceSelect">參考紀錄:</label>
+                <select id="referenceSelect" disabled></select>
+                <button onclick="loadReference()" id="loadReferenceBtn" disabled>讀取紀錄</button>
                 <button onclick="simulateImage()" id="simulateBtn" disabled>模擬出圖</button>
                 <button onclick="showReferenceResults()" id="viewReferenceBtn">查看參考資料</button>
                 <button onclick="analyzeImage()" id="analyzeBtn" disabled>分析</button>
@@ -240,6 +244,8 @@ def index():
             let simulationThresholds = null;
             let simulatedRate = null;
             let regionRevision = 0;
+            let imageLoadRevision = 0;
+            let referenceListRevision = 0;
             const viewport = document.getElementById('viewport');
             const params = new URLSearchParams(window.location.search);
             const simulationFile = params.get('simulation');
@@ -252,7 +258,7 @@ def index():
                 const simulationToolbar = document.getElementById('simulationToolbar');
                 simulationToolbar.appendChild(document.querySelector('.canvas-tools'));
                 simulationToolbar.appendChild(document.getElementById('analyzeBtn'));
-                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'simulateBtn', 'viewReferenceBtn']) {
+                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'simulateBtn', 'viewReferenceBtn', 'referenceSelect', 'loadReferenceBtn']) {
                     document.getElementById(id).disabled = true;
                 }
                 document.querySelector('button[onclick="uploadImage()"]').disabled = true;
@@ -284,7 +290,7 @@ def index():
                     })
                     .catch(e => { document.getElementById('results').textContent = e.message; });
             } else {
-                document.getElementById('layerSelect').addEventListener('change', refreshReferenceStatus);
+                document.getElementById('layerSelect').addEventListener('change', () => refreshReferenceStatus());
                 refreshReferenceStatus();
             }
             
@@ -317,6 +323,7 @@ def index():
                 if (analysisDirty && !confirm('目前修改尚未存檔，確定要上傳其他圖片？')) return;
                 const file = document.getElementById('fileInput').files[0];
                 if (!file) { alert('請選擇圖片'); return; }
+                const loadRevision = ++imageLoadRevision;
                 
                 const sampleId = document.getElementById('sampleId').value || 'N/A';
                 document.getElementById('sampleIdDisplay').textContent = `Sample ID: ${sampleId}`;
@@ -327,11 +334,14 @@ def index():
                 fetch('/upload', {method: 'POST', body: formData})
                     .then(r => r.json())
                     .then(d => {
+                        if (loadRevision !== imageLoadRevision) return;
                         if (d.error) { alert(d.error); return; }
-                        filepath = d.filepath;
                         const imgObj = new Image();
                         imgObj.crossOrigin = 'anonymous';
                         imgObj.onload = () => {
+                            if (loadRevision !== imageLoadRevision) return;
+                            regionRevision++;
+                            filepath = d.filepath;
                             img = imgObj;
                             currentAnalysis = null;
                             analysisDirty = false;
@@ -351,17 +361,85 @@ def index():
                 return regions;
             }
 
-            function refreshReferenceStatus() {
+            function refreshReferenceStatus(preferredId = null) {
+                const listRevision = ++referenceListRevision;
                 const layer = document.getElementById('layerSelect').value;
+                const select = document.getElementById('referenceSelect');
+                const previousId = preferredId || select.value;
+                select.disabled = true;
+                for (const id of ['simulateBtn', 'loadReferenceBtn', 'viewReferenceBtn']) {
+                    document.getElementById(id).disabled = true;
+                }
                 fetch(`/reference/${layer}`)
-                    .then(r => r.json())
+                    .then(r => r.json().then(d => {
+                        if (!r.ok) throw new Error(d.error || '參考紀錄查詢失敗');
+                        return d;
+                    }))
                     .then(d => {
-                        document.getElementById('simulateBtn').disabled = !d.exists;
+                        if (listRevision !== referenceListRevision ||
+                            document.getElementById('layerSelect').value !== layer) return;
+                        select.replaceChildren();
+                        for (const record of d.records) {
+                            const option = document.createElement('option');
+                            option.value = record.id;
+                            option.textContent = record.name + (record.created_at ?
+                                ' (' + new Date(record.created_at).toLocaleString() + ')' : '');
+                            select.appendChild(option);
+                        }
+                        if (d.records.some(record => record.id === previousId)) select.value = previousId;
+                        select.disabled = !d.exists;
+                        for (const id of ['simulateBtn', 'loadReferenceBtn', 'viewReferenceBtn']) {
+                            document.getElementById(id).disabled = !d.exists;
+                        }
                     })
                     .catch(e => {
-                        document.getElementById('simulateBtn').disabled = true;
-                        console.error('參考圖面狀態查詢失敗:', e);
+                        if (listRevision === referenceListRevision &&
+                            document.getElementById('layerSelect').value === layer) alert(e.message);
                     });
+            }
+
+            function loadReference() {
+                const layer = document.getElementById('layerSelect').value;
+                const referenceId = document.getElementById('referenceSelect').value;
+                const loadRevision = ++imageLoadRevision;
+                const previousRegionRevision = regionRevision;
+                fetch(`/reference/${layer}/load`, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({reference_id: referenceId})
+                })
+                .then(r => r.json().then(d => {
+                    if (!r.ok) throw new Error(d.error || '讀取紀錄失敗');
+                    return d;
+                }))
+                .then(d => {
+                    const image = new Image();
+                    image.onload = () => {
+                        if (loadRevision !== imageLoadRevision ||
+                            document.getElementById('layerSelect').value !== layer ||
+                            document.getElementById('referenceSelect').value !== referenceId) return;
+                        if (regionRevision !== previousRegionRevision) {
+                            alert('載入期間框選已變更，請重新讀取紀錄');
+                            return;
+                        }
+                        if (analysisDirty && !confirm('讀取將取代目前未存檔的修改，確定繼續？')) return;
+                        regionRevision++;
+                        filepath = d.filepath;
+                        img = image;
+                        drag = null;
+                        currentAnalysis = d.analysis;
+                        analysisDirty = false;
+                        document.getElementById('sampleId').value = d.sample_id;
+                        document.getElementById('sampleIdDisplay').textContent = 'Sample ID: ' + (d.sample_id || 'N/A');
+                        setupCanvas(d.regions);
+                        saveRects();
+                        if (currentAnalysis) renderAnalysis('已讀取參考紀錄：' + d.name);
+                        else document.getElementById('results').textContent = '已讀取參考紀錄，尚無已存分析資料，請分析並存檔';
+                    };
+                    image.onerror = () => alert('參考圖面載入失敗');
+                    image.src = d.preview_url;
+                })
+                .catch(e => alert(e.message));
             }
 
             function createReference() {
@@ -377,12 +455,20 @@ def index():
                     alert('分析結果已修改，請先存檔再建立參考圖面');
                     return;
                 }
+                const name = prompt('請輸入圖面名稱（最多 100 字；每次存檔建立新紀錄，不覆蓋舊紀錄）');
+                if (name === null) return;
+                if (!name.trim() || name.length > 100) {
+                    alert('請輸入 1 至 100 字的圖面名稱');
+                    return;
+                }
+                const layer = document.getElementById('layerSelect').value;
                 fetch('/reference', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
                         filepath: filepath,
-                        layer: document.getElementById('layerSelect').value,
+                        layer: layer,
+                        name: name.trim(),
                         regions: getImageRegions(),
                         sample_id: document.getElementById('sampleId').value.trim() || 'N/A'
                     })
@@ -391,16 +477,16 @@ def index():
                     if (!r.ok) throw new Error(d.error || '建立參考圖面失敗');
                     return d;
                 }))
-                .then(() => {
-                    document.getElementById('simulateBtn').disabled = false;
-                    alert('參考圖面已建立；若此圖有已存檔的分析資料，也已一併保存');
+                .then(d => {
+                    if (document.getElementById('layerSelect').value === layer) refreshReferenceStatus(d.id);
+                    alert('參考紀錄已建立：' + d.name + '；圖面、框選位置及已存分析資料已一併保存');
                 })
                 .catch(e => alert(e.message));
             }
 
             function showReferenceResults() {
                 const layer = document.getElementById('layerSelect').value;
-                fetch(`/reference/${layer}`)
+                fetch(`/reference/${layer}?id=` + encodeURIComponent(document.getElementById('referenceSelect').value))
                     .then(r => r.json().then(d => {
                         if (!r.ok) throw new Error(d.error || '參考資料讀取失敗');
                         return d;
@@ -433,6 +519,7 @@ def index():
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({
                         layer: document.getElementById('layerSelect').value,
+                        reference_id: document.getElementById('referenceSelect').value,
                         sample_id: document.getElementById('sampleId').value.trim() || 'N/A'
                     })
                 })
@@ -1013,10 +1100,30 @@ def analysis_data():
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({'error': f'分析資料處理失敗: {e}'}), 400
 
-def reference_path(layer):
+def reference_path(layer, reference_id=None):
     if layer not in ('SP', 'T1'):
         return None
-    return os.path.join(app.config['REFERENCE_FOLDER'], f'{layer}.png')
+    if reference_id is None or reference_id == 'legacy':
+        filename = f'{layer}.png'
+    elif (isinstance(reference_id, str) and len(reference_id) == 32
+          and all(char in '0123456789abcdef' for char in reference_id)):
+        filename = f'{layer}-{reference_id}.png'
+    else:
+        return None
+    return os.path.join(app.config['REFERENCE_FOLDER'], filename)
+
+def read_reference(path, layer, reference_id):
+    with Image.open(path) as image:
+        regions = validate_regions(json.loads(image.info['regions']), *image.size)
+        analysis = (validate_analysis(json.loads(image.info['analysis']), image.size)
+                    if 'analysis' in image.info else None)
+        return {
+            'id': reference_id, 'layer': layer,
+            'name': image.info.get('reference_name', f'{layer} 舊版參考圖面'),
+            'created_at': image.info.get('created_at', ''),
+            'sample_id': validate_sample_id(image.info.get('sample_id', '')),
+            'regions': regions, 'analysis': analysis
+        }
 
 def validate_regions(regions, width, height):
     if not isinstance(regions, list) or len(regions) != 2:
@@ -1112,17 +1219,60 @@ def distance_to_boundary(region, xs, ys):
 
 @app.route('/reference/<layer>')
 def reference_status(layer):
-    path = reference_path(layer)
+    reference_id = request.args.get('id')
+    path = reference_path(layer, reference_id)
     if not path:
-        return jsonify({"error": "不支持的層別"}), 400
-    if not os.path.isfile(path):
-        return jsonify({"exists": False, "analysis": None})
+        return jsonify({"error": "層別或參考紀錄 ID 無效"}), 400
     try:
-        with Image.open(path) as image:
-            analysis = json.loads(image.info['analysis']) if 'analysis' in image.info else None
-        return jsonify({"exists": True, "analysis": analysis})
-    except (OSError, ValueError) as e:
+        if reference_id is not None:
+            if not os.path.isfile(path):
+                return jsonify({"error": "參考紀錄不存在"}), 404
+            return jsonify(dict(read_reference(path, layer, reference_id), exists=True))
+        records = []
+        for filename in sorted(os.listdir(app.config['REFERENCE_FOLDER'])):
+            if filename == f'{layer}.png':
+                record_id = 'legacy'
+            elif filename.startswith(f'{layer}-') and filename.endswith('.png'):
+                record_id = filename[len(layer) + 1:-4]
+            else:
+                continue
+            record_path = reference_path(layer, record_id)
+            if record_path:
+                records.append(read_reference(record_path, layer, record_id))
+        records.sort(key=lambda record: record['created_at'], reverse=True)
+        legacy = next((record for record in records if record['id'] == 'legacy'), None)
+        return jsonify({"exists": bool(records), "records": records,
+                        "analysis": legacy['analysis'] if legacy else None})
+    except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"參考資料讀取失敗: {e}"}), 400
+
+@app.route('/reference/<layer>/load', methods=['POST'])
+def load_reference(layer):
+    data = request.get_json(silent=True) or {}
+    reference_id = data.get('reference_id')
+    path = reference_path(layer, reference_id)
+    if reference_id is None or not path:
+        return jsonify({"error": "層別或參考紀錄 ID 無效"}), 400
+    if not os.path.isfile(path):
+        return jsonify({"error": "參考紀錄不存在"}), 404
+    created_paths = []
+    try:
+        record = read_reference(path, layer, reference_id)
+        filename = f'loaded-reference-{uuid.uuid4().hex}.png'
+        destination = os.path.join(app.config['UPLOAD_FOLDER'], filename)
+        with open(path, 'rb') as source, open(destination, 'xb') as target:
+            created_paths.append(destination)
+            target.write(source.read())
+        if record['analysis']:
+            with open(destination + '.analysis.json', 'x', encoding='utf-8') as target:
+                created_paths.append(destination + '.analysis.json')
+                json.dump(record['analysis'], target, ensure_ascii=False, allow_nan=False)
+        return jsonify(dict(record, filepath=destination, preview_url=f'/preview/{filename}'))
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        for created_path in created_paths:
+            if os.path.isfile(created_path):
+                os.unlink(created_path)
+        return jsonify({"error": f"參考紀錄載入失敗: {e}"}), 400
 
 @app.route('/reference', methods=['POST'])
 def create_reference():
@@ -1133,6 +1283,15 @@ def create_reference():
     if not destination:
         return jsonify({"error": "不支持的層別"}), 400
     try:
+        reference_id = None
+        name = data.get('name')
+        if 'name' in data:
+            if (not isinstance(name, str) or not name.strip() or len(name) > 100
+                    or any(ord(char) < 32 for char in name)):
+                raise ValueError('圖面名稱須為 1 至 100 字，不可包含控制字元')
+            name = name.strip()
+            reference_id = uuid.uuid4().hex
+            destination = reference_path(layer, reference_id)
         sample_id = validate_sample_id(data.get('sample_id', ''))
         source = analysis_source(filepath)
         with Image.open(source) as image:
@@ -1140,11 +1299,15 @@ def create_reference():
             saved_analysis = read_analysis(source)
             if saved_analysis:
                 saved_analysis = validate_analysis(saved_analysis, image.size)
-                if saved_analysis['regions'] != regions:
+                if ([region_points(region) for region in saved_analysis['regions']] !=
+                        [region_points(region) for region in regions]):
                     return jsonify({"error": "選取區域與已存分析資料不同，請重新分析並存檔"}), 400
             metadata = PngImagePlugin.PngInfo()
             metadata.add_text('regions', json.dumps(regions))
             metadata.add_text('sample_id', sample_id)
+            if name is not None:
+                metadata.add_text('reference_name', name)
+                metadata.add_text('created_at', datetime.now(timezone.utc).isoformat())
             if saved_analysis:
                 metadata.add_text('analysis', json.dumps(saved_analysis, ensure_ascii=False))
             temporary_path = None
@@ -1157,7 +1320,8 @@ def create_reference():
             finally:
                 if temporary_path and os.path.exists(temporary_path):
                     os.unlink(temporary_path)
-        return jsonify({"message": "參考圖面已建立", "layer": layer})
+        return jsonify({"message": "參考圖面已建立", "layer": layer,
+                        "id": reference_id or 'legacy', "name": name})
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"建立參考圖面失敗: {e}"}), 400
 
@@ -1329,9 +1493,9 @@ def generate_background(original, mask):
 def simulate():
     data = request.get_json(silent=True) or {}
     layer = data.get('layer')
-    reference = reference_path(layer)
+    reference = reference_path(layer, data.get('reference_id'))
     if not reference:
-        return jsonify({"error": "不支持的層別"}), 400
+        return jsonify({"error": "層別或參考紀錄 ID 無效"}), 400
     if not os.path.isfile(reference):
         return jsonify({"error": f"{layer} 尚未建立參考圖面"}), 404
     try:

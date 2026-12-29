@@ -122,6 +122,99 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertFalse(self.client.get('/reference/SP').get_json()['exists'])
 
+    def test_named_references_restore_independent_snapshots_and_simulate_selection(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 5, 'y': 5, 'w': 10, 'h': 10},
+                   {'x': 20, 'y': 20, 'w': 10, 'h': 10}]
+        thresholds = dict(welding_analyzer.DEFAULT_THRESHOLDS, brazing_rate_min=92)
+        saved = self.save_thresholds(uploaded['filepath'], regions, thresholds).get_json()['analysis']
+        saved['edited'] = dict(saved['edited'], normal_percentage=93, condition_1=True)
+        self.assertEqual(self.client.post('/analysis-data', json={
+            'filepath': uploaded['filepath'], 'analysis': saved
+        }).status_code, 200)
+        payload = {'filepath': uploaded['filepath'], 'layer': 'SP',
+                   'regions': regions, 'name': '圖面 / A', 'sample_id': 'Sample A'}
+        first = self.client.post('/reference', json=payload)
+        self.assertEqual(first.status_code, 200)
+        first_id = first.get_json()['id']
+        second_regions = [{'x': 2, 'y': 2, 'w': 10, 'h': 10},
+                          {'x': 25, 'y': 25, 'w': 10, 'h': 10}]
+        Image.new('RGB', (40, 40), (120, 120, 120)).save(uploaded['filepath'], format='TIFF')
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], second_regions).status_code, 200)
+        second = self.client.post('/reference', json=dict(payload, regions=second_regions))
+        self.assertEqual(second.status_code, 200)
+        self.assertNotEqual(first_id, second.get_json()['id'])
+        # A new client reads persisted records, without relying on browser state.
+        reader = welding_analyzer.app.test_client()
+        records = reader.get('/reference/SP').get_json()['records']
+        self.assertEqual(len(records), 2)
+        self.assertEqual({record['name'] for record in records}, {'圖面 / A'})
+        self.assertTrue(all(record['created_at'] for record in records))
+        self.assertEqual(reader.get('/reference/T1').get_json()['records'], [])
+        loaded = reader.post('/reference/SP/load', json={'reference_id': first_id})
+        self.assertEqual(loaded.status_code, 200)
+        snapshot = loaded.get_json()
+        self.assertEqual(snapshot['regions'], regions)
+        self.assertEqual(snapshot['analysis'], saved)
+        self.assertEqual(snapshot['sample_id'], 'Sample A')
+        with Image.open(io.BytesIO(reader.get(snapshot['preview_url']).data)) as image:
+            self.assertTrue(np.all(np.asarray(image) == 100))
+        data = reader.get('/analysis-data', query_string={'filepath': snapshot['filepath']})
+        self.assertEqual(data.get_json()['analysis'], saved)
+        recreated = reader.post('/reference', json={
+            'filepath': snapshot['filepath'], 'layer': 'SP', 'name': '重新存檔',
+            'regions': [{'points': welding_analyzer.region_points(region)} for region in regions]
+        })
+        self.assertEqual(recreated.status_code, 200)
+        self.assertEqual(reader.post('/analyze', json={
+            'filepath': snapshot['filepath'], 'regions': regions
+        }).status_code, 200)
+        self.assertEqual(self.save_thresholds(snapshot['filepath'], regions).status_code, 200)
+        original = reader.get('/reference/SP', query_string={'id': first_id}).get_json()
+        self.assertEqual(original['analysis'], saved)
+        simulated = reader.post('/simulate', json={'layer': 'SP', 'reference_id': first_id})
+        self.assertEqual(simulated.status_code, 200)
+        self.assertEqual(simulated.get_json()['regions'], regions)
+        self.assertEqual(simulated.get_json()['thresholds'], thresholds)
+        self.assertEqual(simulated.get_json()['sample_id'], 'Sample A')
+        self.assertEqual(reader.post('/reference/T1/load', json={
+            'reference_id': first_id
+        }).status_code, 404)
+
+    def test_reference_rejects_invalid_names_and_ids(self):
+        uploaded = self.upload_tiff().get_json()
+        payload = {'filepath': uploaded['filepath'], 'layer': 'SP',
+                   'regions': [{'x': 5, 'y': 5, 'w': 10, 'h': 10}] * 2}
+        for name in ('', '   ', 'a' * 101, 'bad\nname', 123, None):
+            with self.subTest(name=name):
+                self.assertEqual(self.client.post('/reference', json=dict(payload, name=name)).status_code, 400)
+        self.assertEqual(os.listdir(welding_analyzer.app.config['REFERENCE_FOLDER']), [])
+        for reference_id in ('../SP', 'SP.png', '', ['legacy'], 'g' * 32):
+            with self.subTest(reference_id=reference_id):
+                self.assertEqual(self.client.post('/reference/SP/load', json={
+                    'reference_id': reference_id
+                }).status_code, 400)
+                self.assertEqual(self.client.post('/simulate', json={
+                    'layer': 'SP', 'reference_id': reference_id
+                }).status_code, 400)
+        self.assertEqual(self.client.get('/reference/SP?id=../SP').status_code, 400)
+        self.assertEqual(self.client.post('/reference/SP/load', json={}).status_code, 400)
+        missing = 'a' * 32
+        self.assertEqual(self.client.get('/reference/SP?id=' + missing).status_code, 404)
+
+    def test_legacy_reference_can_be_loaded_without_analysis(self):
+        uploaded = self.upload_tiff().get_json()
+        regions = [{'x': 5, 'y': 5, 'w': 10, 'h': 10}] * 2
+        self.assertEqual(self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
+        }).status_code, 200)
+        records = self.client.get('/reference/SP').get_json()['records']
+        self.assertEqual(records[0]['id'], 'legacy')
+        loaded = self.client.post('/reference/SP/load', json={'reference_id': 'legacy'})
+        self.assertEqual(loaded.status_code, 200)
+        self.assertEqual(loaded.get_json()['regions'], regions)
+        self.assertIsNone(loaded.get_json()['analysis'])
+
     def test_simulation_rejects_unknown_layer(self):
         response = self.client.post('/simulate', json={
             'layer': 'unknown',
