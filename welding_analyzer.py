@@ -215,7 +215,7 @@ def index():
                 <input type="file" id="folderInput" webkitdirectory multiple accept=".png" hidden>
                 <select id="importSelect" hidden></select>
                 <button onclick="importReference()" id="importFileBtn" hidden>讀取所選檔案</button>
-                <button onclick="simulateImage()" id="simulateBtn" disabled>模擬出圖</button>
+                <button onclick="simulateImage()" id="simulateBtn">模擬出圖</button>
                 <button onclick="showReferenceResults()" id="viewReferenceBtn">查看參考資料</button>
                 <button onclick="analyzeImage()" id="analyzeBtn" disabled>分析</button>
             </div>
@@ -404,7 +404,7 @@ def index():
                 const select = document.getElementById('referenceSelect');
                 const previousId = preferredId || select.value;
                 select.disabled = true;
-                for (const id of ['simulateBtn', 'loadReferenceBtn', 'viewReferenceBtn']) {
+                for (const id of ['loadReferenceBtn', 'viewReferenceBtn']) {
                     document.getElementById(id).disabled = true;
                 }
                 fetch(`/reference/${layer}`)
@@ -425,7 +425,7 @@ def index():
                         }
                         if (d.records.some(record => record.id === previousId)) select.value = previousId;
                         select.disabled = !d.exists;
-                        for (const id of ['simulateBtn', 'loadReferenceBtn', 'viewReferenceBtn']) {
+                        for (const id of ['loadReferenceBtn', 'viewReferenceBtn']) {
                             document.getElementById(id).disabled = !d.exists;
                         }
                     })
@@ -581,6 +581,10 @@ def index():
                     alert('請先完成樣品面和焊接面設定');
                     return;
                 }
+                if (boundaryDraft) {
+                    alert('請先按「閉合線」完成畫線，或按「取消畫線」');
+                    return;
+                }
                 if (analysisDirty) {
                     alert('分析結果已修改，請先存檔再建立參考圖面');
                     return;
@@ -678,8 +682,8 @@ def index():
                 document.getElementById('drawWeld2Btn').disabled = !ready || drawing || !regions[0] || !['separate', 'ring'].includes(weldMode);
                 document.getElementById('finishBoundaryBtn').disabled = !drawing || boundaryDraft.points.length < 3;
                 document.getElementById('cancelBoundaryBtn').disabled = !drawing;
-                document.getElementById('analyzeBtn').disabled = !ready || drawing || !hasRegions;
-                if (!simulationFile) document.getElementById('referenceBtn').disabled = !ready || drawing || !hasRegions;
+                document.getElementById('analyzeBtn').disabled = !ready;
+                if (!simulationFile) document.getElementById('referenceBtn').disabled = !ready;
                 if (!simulationFile) document.getElementById('overwriteReferenceBtn').disabled =
                     !(ready && !drawing && hasRegions && !analysisDirty && currentAnalysis &&
                       loadedSource && loadedSource.kind === 'internal');
@@ -989,6 +993,10 @@ def index():
                 }
                 if (!regionsReady()) {
                     alert('請先完成樣品面和焊接面設定');
+                    return;
+                }
+                if (boundaryDraft) {
+                    alert('請先按「閉合線」完成畫線，或按「取消畫線」');
                     return;
                 }
                 if (analysisDirty && !confirm('目前修改尚未存檔，重新分析會捨棄修改。繼續？')) return;
