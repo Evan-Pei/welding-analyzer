@@ -1593,6 +1593,14 @@ def generate_region(original, mask, is_weld, rng=None):
     if not mask.any():
         return original.copy(), None
     rng = rng if rng is not None else np.random.default_rng()
+    lower, upper = (85, 95) if is_weld else (70, 90)
+    for protection in ((48, 2), (96, 1), (256, 0)):
+        generated, similarity = _generate_region_once(original, mask, is_weld, rng, protection)
+        if lower <= similarity <= upper:
+            return generated, similarity
+    raise ValueError(f'無法產生符合 {lower}～{upper}% RGB 近似度的區域')
+
+def _generate_region_once(original, mask, is_weld, rng, protection):
     height, width = original.shape[:2]
     grid_height, grid_width = max(2, min(16, height // 32)), max(2, min(16, width // 32))
     noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
@@ -1612,7 +1620,7 @@ def generate_region(original, mask, is_weld, rng=None):
     target = rng.uniform(0.052, 0.058) if is_weld else 0.9 * rng.uniform(0.16, 0.25)
     budget = target * 255 * source.size
     score = field[ys, xs, 2]
-    frozen = near_contour(original)[ys, xs]
+    frozen = near_contour(original, *protection)[ys, xs]
     eligible = np.any(warp_difference != 0, axis=1) & ~frozen
     lo, hi = -1, 255
     while hi - lo > 1:
@@ -1637,7 +1645,8 @@ def generate_region(original, mask, is_weld, rng=None):
         near_red = ((red > green) & (red > blue) & (chroma >= 50) &
                     (4 * np.abs(green - blue) <= chroma))
         lighten &= ~(near_orange | near_red)[:, None]
-        texture = np.where(lighten, 255 - remaining, -remaining)
+        darker_or_brighter = np.clip(np.where(remaining > 127, -remaining, 255 - remaining), -64, 64)
+        texture = np.where(lighten, 255 - remaining, darker_or_brighter)
     else:
         minimum = 110 + score[:, None].astype(np.int16) // 16
         texture = minimum[free] * np.where(remaining <= 127, 1, -1)
@@ -1659,11 +1668,7 @@ def generate_region(original, mask, is_weld, rng=None):
     difference[free] = best_delta
     generated = original.copy()
     generated[ys, xs] = np.clip(source + difference, 0, 255).astype(np.uint8)
-    similarity = rgb_similarity(original[mask], generated[mask])
-    lower, upper = (85, 95) if is_weld else (70, 90)
-    if not lower <= similarity <= upper:
-        raise ValueError(f'無法產生符合 {lower}～{upper}% RGB 近似度的區域')
-    return generated, similarity
+    return generated, rgb_similarity(original[mask], generated[mask])
 
 def generate_weld(original, selected, rng=None):
     return generate_region(original, selected, True, rng)
