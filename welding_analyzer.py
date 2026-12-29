@@ -1630,7 +1630,7 @@ def load_reference(layer):
                 os.unlink(created_path)
         return jsonify({"error": f"參考紀錄載入失敗: {e}"}), 400
 
-def write_reference_file(source, destination, regions, sample_id, name=None, created_at=None):
+def write_reference_file(source, destination, regions, sample_id, name=None, created_at=None, thresholds=None):
     with Image.open(source) as image:
         regions = validate_regions(regions, *image.size)
         saved_analysis = read_analysis(source)
@@ -1638,9 +1638,14 @@ def write_reference_file(source, destination, regions, sample_id, name=None, cre
             saved_analysis = validate_analysis(saved_analysis, image.size)
             if not regions_equal(saved_analysis['regions'], regions):
                 raise ValueError("選取區域與已存分析資料不同，請重新分析並存檔")
+        if saved_analysis and 'thresholds' in saved_analysis:
+            stored_thresholds = saved_analysis['thresholds']
+        else:
+            stored_thresholds = validate_thresholds(thresholds) if thresholds is not None else DEFAULT_THRESHOLDS.copy()
         metadata = PngImagePlugin.PngInfo()
         metadata.add_text('regions', json.dumps(regions))
         metadata.add_text('sample_id', sample_id)
+        metadata.add_text('thresholds', json.dumps(stored_thresholds))
         if name is not None:
             metadata.add_text('reference_name', name)
             metadata.add_text('created_at', created_at or datetime.now(timezone.utc).isoformat())
@@ -1676,7 +1681,8 @@ def create_reference():
             reference_id = uuid.uuid4().hex
             destination = reference_path(layer, reference_id)
         sample_id = validate_sample_id(data.get('sample_id', ''))
-        write_reference_file(analysis_source(filepath), destination, data.get('regions'), sample_id, name)
+        write_reference_file(analysis_source(filepath), destination, data.get('regions'), sample_id, name,
+                             thresholds=data.get('thresholds'))
         return jsonify({"message": "參考圖面已建立", "layer": layer,
                         "id": reference_id or 'legacy', "name": name})
     except (OSError, KeyError, TypeError, ValueError) as e:
@@ -1697,7 +1703,7 @@ def overwrite_reference(layer):
             name = existing.info.get('reference_name')
             created_at = existing.info.get('created_at')
         write_reference_file(analysis_source(data.get('filepath', '')), path, data.get('regions'),
-                             sample_id, name, created_at)
+                             sample_id, name, created_at, thresholds=data.get('thresholds'))
         return jsonify({"message": "參考紀錄已覆蓋", "layer": layer, "id": reference_id, "name": name})
     except (OSError, KeyError, TypeError, ValueError) as e:
         return jsonify({"error": f"覆蓋參考紀錄失敗: {e}"}), 400
@@ -1815,8 +1821,8 @@ def generate_region(original, mask, is_weld, rng=None, target_difference=None):
     lower, upper = (80, 97) if is_weld else (70, 80)
     if target_difference is None:
         target_difference = rng.uniform(0.05, 0.10) if is_weld else rng.uniform(0.22, 0.28)
-    candidates = 1 if is_weld else 4
-    for _ in range(12):
+    for attempt in range(12):
+        candidates = 1 if is_weld else (2 if attempt < 6 else 4)
         generated, similarity = _relocate_region(original, mask, rng, target_difference, candidates)
         if generated is not None and lower <= similarity <= upper:
             return generated, similarity
@@ -1855,19 +1861,20 @@ def _relocate_region(original, mask, rng, target_difference, candidates=1):
             best_sx[better], best_sy[better] = sx0[better], sy0[better]
         return best_difference, best_sx, best_sy
 
-    best, best_error = None, float('inf')
-    for radius in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
-        pixel_difference, _, _ = best_candidates(radius)
+    best, best_error, best_arrays = None, float('inf'), None
+    for radius in (2, 8, 32, 128, 384):
+        arrays = best_candidates(radius)
+        pixel_difference = arrays[0]
         cumulative = np.cumsum(pixel_difference[order]) / count_total
         k = int(np.searchsorted(cumulative, target_difference))
         for count in {min(k, count_total), min(k + 1, count_total)}:
             difference = cumulative[count - 1] if count else 0.0
             if abs(difference - target_difference) < best_error:
-                best_error, best = abs(difference - target_difference), (radius, count)
+                best_error, best, best_arrays = abs(difference - target_difference), (radius, count), arrays
     if best is None:
         return None, None
-    radius, count = best
-    pixel_difference, sx0, sy0 = best_candidates(radius)
+    _, count = best
+    pixel_difference, sx0, sy0 = best_arrays
     moved = np.zeros(count_total, dtype=bool)
     moved[order[:count]] = True
     moved &= pixel_difference > 0
@@ -1921,7 +1928,10 @@ def simulate():
         with Image.open(reference) as image:
             regions = validate_regions(json.loads(image.info['regions']), *image.size)
             saved_analysis = json.loads(image.info['analysis']) if 'analysis' in image.info else None
-            thresholds = validate_thresholds(saved_analysis.get('thresholds') if isinstance(saved_analysis, dict) else None)
+            stored_thresholds = saved_analysis.get('thresholds') if isinstance(saved_analysis, dict) else None
+            if stored_thresholds is None and 'thresholds' in image.info:
+                stored_thresholds = json.loads(image.info['thresholds'])
+            thresholds = validate_thresholds(stored_thresholds)
             sample_id = (supplied_sample_id if supplied_sample_id is not None
                          else validate_sample_id(image.info.get('sample_id', '')))
             original = np.array(image.convert('RGB'))

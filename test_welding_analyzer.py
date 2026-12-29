@@ -749,9 +749,20 @@ class ImageWorkflowTests(unittest.TestCase):
         uploaded = self.upload_tiff().get_json()
         regions = [{'x': 0, 'y': 0, 'w': 20, 'h': 20},
                    {'x': 20, 'y': 20, 'w': 20, 'h': 20}]
-        self.assertEqual(self.client.post('/reference', json={
+        created = self.client.post('/reference', json={
             'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': regions
-        }).status_code, 200)
+        })
+        self.assertEqual(created.status_code, 200)
+        result = self.client.post('/simulate', json={'layer': 'SP'})
+        self.assertNotEqual(result.status_code, 400, result.get_json())
+        reference = welding_analyzer.reference_path('SP')
+        with Image.open(reference) as image:
+            image.load()
+            metadata = PngImagePlugin.PngInfo()
+            for key, value in image.info.items():
+                if key != 'thresholds':
+                    metadata.add_text(key, value)
+            image.save(reference, pnginfo=metadata)
         result = self.client.post('/simulate', json={'layer': 'SP'})
         self.assertEqual(result.status_code, 400)
         self.assertIn('尚未保存判定門檻', result.get_json()['error'])
