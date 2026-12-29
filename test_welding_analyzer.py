@@ -499,7 +499,7 @@ class ImageWorkflowTests(unittest.TestCase):
         folder = welding_analyzer.app.config['UPLOAD_FOLDER']
         before = set(os.listdir(folder))
         with patch.object(welding_analyzer, 'generate_weld',
-                          side_effect=lambda original, selected, rng, target=None: (original.copy(), 100)):
+                          side_effect=lambda *args, **kwargs: (args[0].copy(), 100)):
             result = self.client.post('/simulate', json={'layer': 'SP'})
         self.assertEqual(result.status_code, 400)
         self.assertIn('無法同時縮小', result.get_json()['error'])

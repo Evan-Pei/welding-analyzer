@@ -1814,7 +1814,7 @@ def near_contour(pixels, threshold=48, radius=2):
         edge = grown
     return edge
 
-def generate_region(original, mask, is_weld, rng=None, target_difference=None):
+def generate_region(original, mask, is_weld, rng=None, target_difference=None, candidates=None):
     if not mask.any():
         return original.copy(), None
     rng = rng if rng is not None else np.random.default_rng()
@@ -1822,8 +1822,8 @@ def generate_region(original, mask, is_weld, rng=None, target_difference=None):
     if target_difference is None:
         target_difference = rng.uniform(0.05, 0.10) if is_weld else rng.uniform(0.22, 0.28)
     for attempt in range(12):
-        candidates = 1 if is_weld else (2 if attempt < 6 else 4)
-        generated, similarity = _relocate_region(original, mask, rng, target_difference, candidates)
+        attempt_candidates = candidates or (1 if is_weld else (2 if attempt < 6 else 4))
+        generated, similarity = _relocate_region(original, mask, rng, target_difference, attempt_candidates)
         if generated is not None and lower <= similarity <= upper:
             return generated, similarity
     raise ValueError(f'無法在不產生新顏色的前提下，產生符合 {lower}～{upper}% RGB 近似度的區域')
@@ -1885,8 +1885,8 @@ def _relocate_region(original, mask, rng, target_difference, candidates=1):
     return generated, rgb_similarity(original[mask], generated[mask])
 
 
-def generate_weld(original, selected, rng=None, target_difference=None):
-    return generate_region(original, selected, True, rng, target_difference)
+def generate_weld(original, selected, rng=None, target_difference=None, candidates=None):
+    return generate_region(original, selected, True, rng, target_difference, candidates)
 
 def simulate_weld(original, selected, rng=None):
     if not selected.any():
@@ -1894,9 +1894,9 @@ def simulate_weld(original, selected, rng=None):
     rng = rng if rng is not None else np.random.default_rng()
     target = rng.uniform(0.05, 0.10)
     best, best_gap = None, float('inf')
-    for _ in range(8):
+    for attempt in range(20):
         try:
-            generated, _ = generate_weld(original, selected, rng, target)
+            generated, _ = generate_weld(original, selected, rng, target, (1, 2, 2, 4, 4, 8, 8, 16)[min(attempt, 7)])
         except ValueError:
             target = min(0.2, target + 0.005)
             continue
