@@ -1812,54 +1812,67 @@ def generate_region(original, mask, is_weld, rng=None, target_difference=None):
     if not mask.any():
         return original.copy(), None
     rng = rng if rng is not None else np.random.default_rng()
-    lower, upper = (85, 95) if is_weld else (70, 90)
+    lower, upper = (80, 97) if is_weld else (70, 80)
     if target_difference is None:
-        target_difference = rng.uniform(0.052, 0.058) if is_weld else 0.9 * rng.uniform(0.16, 0.25)
-    for _ in range(8):
-        generated, similarity = _relocate_region(original, mask, rng, target_difference)
+        target_difference = rng.uniform(0.05, 0.10) if is_weld else rng.uniform(0.22, 0.28)
+    candidates = 1 if is_weld else 4
+    for _ in range(12):
+        generated, similarity = _relocate_region(original, mask, rng, target_difference, candidates)
         if generated is not None and lower <= similarity <= upper:
             return generated, similarity
     raise ValueError(f'無法在不產生新顏色的前提下，產生符合 {lower}～{upper}% RGB 近似度的區域')
 
-def _relocate_region(original, mask, rng, target_difference):
+def _relocate_region(original, mask, rng, target_difference, candidates=1):
     height, width = original.shape[:2]
     grid_height, grid_width = max(2, min(16, height // 32)), max(2, min(16, width // 32))
-    noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
-    field = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
-    offsets = (field.astype(np.float64) - 127.5) / 127.5
     ys, xs = np.nonzero(mask)
+    count_total = len(ys)
     frozen_map = near_contour(original)
     frozen = frozen_map[ys, xs]
-    score = field[ys, xs, 2].astype(np.int16)
     source = original[ys, xs].astype(np.int16)
-    best_pixels, best_error = None, float('inf')
-    radii = (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
-    for radius in radii:
-        sx0 = np.clip(xs + np.rint(offsets[ys, xs, 0] * radius).astype(int), 0, width - 1)
-        sy0 = np.clip(ys + np.rint(offsets[ys, xs, 1] * radius).astype(int), 0, height - 1)
+    fields = []
+    for _ in range(candidates):
+        noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
+        fields.append(np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC)))
+    order = np.argsort(-fields[0][ys, xs, 2].astype(np.int16), kind='stable')
+
+    def displaced(field, radius):
+        offsets = (field[ys, xs].astype(np.float64) - 127.5) / 127.5
+        sx0 = np.clip(xs + np.rint(offsets[:, 0] * radius).astype(int), 0, width - 1)
+        sy0 = np.clip(ys + np.rint(offsets[:, 1] * radius).astype(int), 0, height - 1)
         movable = mask[sy0, sx0] & ~frozen & ~frozen_map[sy0, sx0]
+        return sx0, sy0, movable
 
-        def evaluate(threshold):
-            move = movable & (score > threshold)
-            sx = np.where(move, sx0, xs)
-            sy = np.where(move, sy0, ys)
-            difference = np.abs(original[sy, sx].astype(np.int16) - source).mean() / 255
-            return difference, sx, sy
+    def best_candidates(radius):
+        best_difference = np.zeros(count_total)
+        best_sx, best_sy = xs.copy(), ys.copy()
+        for field in fields:
+            sx0, sy0, movable = displaced(field, radius)
+            difference = np.where(
+                movable, np.abs(original[sy0, sx0].astype(np.int16) - source).mean(axis=1) / 255, 0.0)
+            better = difference > best_difference
+            best_difference[better] = difference[better]
+            best_sx[better], best_sy[better] = sx0[better], sy0[better]
+        return best_difference, best_sx, best_sy
 
-        low, high = -1, 255
-        while high - low > 1:
-            middle = (low + high) // 2
-            if evaluate(middle)[0] > target_difference:
-                low = middle
-            else:
-                high = middle
-        for threshold in (low, high):
-            difference, sx, sy = evaluate(threshold)
+    best, best_error = None, float('inf')
+    for radius in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512):
+        pixel_difference, _, _ = best_candidates(radius)
+        cumulative = np.cumsum(pixel_difference[order]) / count_total
+        k = int(np.searchsorted(cumulative, target_difference))
+        for count in {min(k, count_total), min(k + 1, count_total)}:
+            difference = cumulative[count - 1] if count else 0.0
             if abs(difference - target_difference) < best_error:
-                best_error, best_pixels = abs(difference - target_difference), (sx, sy)
-    if best_pixels is None:
+                best_error, best = abs(difference - target_difference), (radius, count)
+    if best is None:
         return None, None
-    sx, sy = best_pixels
+    radius, count = best
+    pixel_difference, sx0, sy0 = best_candidates(radius)
+    moved = np.zeros(count_total, dtype=bool)
+    moved[order[:count]] = True
+    moved &= pixel_difference > 0
+    sx = np.where(moved, sx0, xs)
+    sy = np.where(moved, sy0, ys)
     generated = original.copy()
     generated[ys, xs] = original[sy, sx]
     return generated, rgb_similarity(original[mask], generated[mask])
@@ -1872,24 +1885,24 @@ def simulate_weld(original, selected, rng=None):
     if not selected.any():
         raise ValueError('焊接區域沒有像素')
     rng = rng if rng is not None else np.random.default_rng()
-    target = rng.uniform(0.052, 0.058)
+    target = rng.uniform(0.05, 0.10)
     best, best_gap = None, float('inf')
-    for _ in range(16):
+    for _ in range(8):
         try:
             generated, _ = generate_weld(original, selected, rng, target)
         except ValueError:
-            target = min(0.2, target + 0.002)
+            target = min(0.2, target + 0.005)
             continue
         generated = adjust_weld_warm_area(original, generated, selected, rng)
         similarity = rgb_similarity(original[selected], generated[selected])
-        if 93 <= similarity <= 95:
-            return generated, similarity
-        if 85 <= similarity <= 95 and abs(similarity - 94.5) < best_gap:
-            best, best_gap = (generated, similarity), abs(similarity - 94.5)
-        target = min(0.2, max(0.03, target + (similarity - 94.5) / 100))
+        if 90 <= similarity <= 95 and abs(similarity - 92.5) < best_gap:
+            best, best_gap = (generated, similarity), abs(similarity - 92.5)
+        if best_gap <= 1.5:
+            break
+        target = min(0.2, max(0.03, target + (similarity - 92.5) / 200))
     if best is not None:
         return best
-    raise ValueError('無法同時縮小焊接區紅橘面積及維持 85～95% RGB 近似度')
+    raise ValueError('無法同時縮小焊接區紅橘面積及維持 90～95% RGB 近似度')
 
 def generate_background(original, mask):
     return generate_region(original, mask, False)
