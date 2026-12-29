@@ -813,14 +813,28 @@ def index():
             canvas.ondblclick = e => {
                 if (!img || boundaryDraft) return;
                 const p = mousePoint(e);
+                for (let r = 0; r < regions.length; r++) {
+                    if (!regions[r]) continue;
+                    const index = regions[r].points.findIndex(v => Math.hypot(v.x-p.x, v.y-p.y) <= 10/displayScale);
+                    if (index < 0) continue;
+                    if (regions[r].points.length <= 3) {
+                        alert('每條線至少需要 3 個端點');
+                        return;
+                    }
+                    regions[r].points.splice(index, 1);
+                    regionRevision++;
+                    drawCanvas();
+                    saveRects();
+                    return;
+                }
                 let closest = null;
-                regions.filter(Boolean).forEach((region, r) => region.points.forEach((a, i) => {
+                regions.forEach((region, r) => { if (!region) return; region.points.forEach((a, i) => {
                     const projection = segmentProjection(p, a, region.points[(i+1) % region.points.length]);
                     if (projection.t > 0.01 && projection.t < 0.99 &&
                         projection.distance <= 10/displayScale && (!closest || projection.distance < closest.distance)) {
                         closest = {...projection, r, i};
                     }
-                }));
+                }); });
                 if (closest) {
                     regions[closest.r].points.splice(closest.i + 1, 0, {x: closest.x, y: closest.y});
                     drawCanvas();
