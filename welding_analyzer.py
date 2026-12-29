@@ -493,7 +493,7 @@ def index():
             }
 
             document.getElementById('folderInput').addEventListener('change', e => {
-                const files = Array.from(e.target.files).filter(file => /\.png$/i.test(file.name))
+                const files = Array.from(e.target.files).filter(file => file.name.toLowerCase().endsWith('.png'))
                     .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant'));
                 const select = document.getElementById('importSelect');
                 select.replaceChildren();
