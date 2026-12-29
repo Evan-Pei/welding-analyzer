@@ -1873,17 +1873,22 @@ def simulate_weld(original, selected, rng=None):
         raise ValueError('焊接區域沒有像素')
     rng = rng if rng is not None else np.random.default_rng()
     target = rng.uniform(0.052, 0.058)
-    for _ in range(12):
+    best, best_gap = None, float('inf')
+    for _ in range(16):
         try:
             generated, _ = generate_weld(original, selected, rng, target)
         except ValueError:
-            target = min(0.2, target + 0.005)
+            target = min(0.2, target + 0.002)
             continue
         generated = adjust_weld_warm_area(original, generated, selected, rng)
         similarity = rgb_similarity(original[selected], generated[selected])
-        if 85 <= similarity <= 95:
+        if 93 <= similarity <= 95:
             return generated, similarity
-        target = min(0.2, max(0.03, target + (similarity - 90) / 200))
+        if 85 <= similarity <= 95 and abs(similarity - 94.5) < best_gap:
+            best, best_gap = (generated, similarity), abs(similarity - 94.5)
+        target = min(0.2, max(0.03, target + (similarity - 94.5) / 100))
+    if best is not None:
+        return best
     raise ValueError('無法同時縮小焊接區紅橘面積及維持 85～95% RGB 近似度')
 
 def generate_background(original, mask):
