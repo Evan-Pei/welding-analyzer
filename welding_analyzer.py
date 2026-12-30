@@ -208,6 +208,10 @@ def index():
                 <button onclick="createReference()" id="referenceBtn" disabled>建立參考圖面</button>
                 <button onclick="createReference()" id="referenceBtn" disabled>建立參考圖面（另存新檔）</button>
                 <button onclick="overwriteReference()" id="overwriteReferenceBtn" disabled>覆蓋原紀錄</button>
+                <button onclick="saveReferenceFile()" id="saveReferenceFileBtn">儲存參考檔</button>
+                <button onclick="openReferenceFile()" id="openReferenceFileBtn">打開參考檔</button>
+                <button onclick="overwriteReferenceFile()" id="overwriteReferenceFileBtn" disabled>覆寫參考檔</button>
+                <input type="file" id="referenceFileInput" accept="image/png,.png" hidden>
                 <label for="referenceSelect">參考紀錄:</label>
                 <select id="referenceSelect" disabled></select>
                 <button onclick="loadReference()" id="loadReferenceBtn" disabled>讀取程式內紀錄</button>
@@ -281,7 +285,7 @@ def index():
                 const simulationToolbar = document.getElementById('simulationToolbar');
                 simulationToolbar.appendChild(document.querySelector('.canvas-tools'));
                 simulationToolbar.appendChild(document.getElementById('analyzeBtn'));
-                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'overwriteReferenceBtn', 'importReferenceBtn', 'simulateBtn', 'viewReferenceBtn', 'referenceSelect', 'loadReferenceBtn']) {
+                for (const id of ['sampleId', 'fileInput', 'layerSelect', 'referenceBtn', 'overwriteReferenceBtn', 'saveReferenceFileBtn', 'openReferenceFileBtn', 'overwriteReferenceFileBtn', 'importReferenceBtn', 'simulateBtn', 'viewReferenceBtn', 'referenceSelect', 'loadReferenceBtn']) {
                     document.getElementById(id).disabled = true;
                 }
                 document.querySelector('button[onclick="uploadImage()"]').disabled = true;
@@ -541,6 +545,150 @@ def index():
                 .catch(e => alert(e.message));
             }
 
+            async function fetchReferenceFile(name) {
+                const response = await fetch('/reference/export', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        filepath: filepath,
+                        regions: getImageRegions(),
+                        sample_id: document.getElementById('sampleId').value.trim() || 'N/A',
+                        name: name
+                    })
+                });
+                if (!response.ok) {
+                    const d = await response.json();
+                    throw new Error(d.error || '匯出參考檔失敗');
+                }
+                return await response.blob();
+            }
+
+            function referenceFileProblem() {
+                if (!img || !filepath) return '請先上傳圖片';
+                if (!regionsReady()) return '請先完成樣品面和焊接面設定';
+                if (analysisDirty) return '分析結果已修改，請先存檔再儲存參考檔';
+                return null;
+            }
+
+            function chooseFileFromInput(id) {
+                return new Promise((resolve, reject) => {
+                    const input = document.getElementById(id);
+                    input.value = '';
+                    input.onchange = () => {
+                        input.onchange = null;
+                        if (input.files[0]) resolve(input.files[0]);
+                        else reject(new DOMException('未選取檔案', 'AbortError'));
+                    };
+                    input.click();
+                });
+            }
+
+            async function saveReferenceFile() {
+                const problem = referenceFileProblem();
+                if (problem) { alert(problem); return; }
+                try {
+                    let handle = null, name;
+                    if (window.showSaveFilePicker) {
+                        handle = await showSaveFilePicker({
+                            suggestedName: 'reference.png',
+                            types: [{description: '參考圖面 PNG', accept: {'image/png': ['.png']}}]
+                        });
+                        name = handle.name.replace(/[.]png$/i, '');
+                    } else {
+                        name = prompt('請輸入參考圖面名稱（1 至 100 字）');
+                        if (name === null) return;
+                        name = name.trim();
+                    }
+                    if (!name || name.length > 100) { alert('請輸入 1 至 100 字的名稱'); return; }
+                    const blob = await fetchReferenceFile(name);
+                    if (handle) {
+                        const writable = await handle.createWritable();
+                        await writable.write(blob);
+                        await writable.close();
+                        loadedSource = {kind: 'file', layer: document.getElementById('layerSelect').value, name, handle};
+                    } else {
+                        const link = document.createElement('a');
+                        link.href = URL.createObjectURL(blob);
+                        link.download = name + '.png';
+                        link.click();
+                        URL.revokeObjectURL(link.href);
+                        loadedSource = {kind: 'file', layer: document.getElementById('layerSelect').value, name, handle: null};
+                    }
+                    updateRegionButtons();
+                    alert('已儲存參考檔：' + name);
+                } catch (e) {
+                    if (e.name !== 'AbortError') alert(e.message);
+                }
+            }
+
+            async function openReferenceFile() {
+                if (analysisDirty && !confirm('目前修改尚未存檔，打開參考檔會取代目前內容。繼續？')) return;
+                let handle = null, file;
+                try {
+                    if (window.showOpenFilePicker) {
+                        [handle] = await showOpenFilePicker({
+                            types: [{description: '參考圖面 PNG', accept: {'image/png': ['.png']}}],
+                            multiple: false
+                        });
+                        file = await handle.getFile();
+                    } else {
+                        file = await chooseFileFromInput('referenceFileInput');
+                    }
+                } catch (e) {
+                    if (e.name !== 'AbortError') alert(e.message);
+                    return;
+                }
+                await loadReferenceFileObject(file, handle);
+            }
+
+            async function loadReferenceFileObject(file, handle) {
+                const layer = document.getElementById('layerSelect').value;
+                const loadRevision = ++imageLoadRevision;
+                const formData = new FormData();
+                formData.append('file', file);
+                try {
+                    const response = await fetch(`/reference/${layer}/import`, {method: 'POST', body: formData});
+                    const d = await response.json();
+                    if (!response.ok) throw new Error(d.error || '打開參考檔失敗');
+                    const image = new Image();
+                    await new Promise((resolve, reject) => {
+                        image.onload = resolve;
+                        image.onerror = () => reject(new Error('參考圖面載入失敗'));
+                        image.src = d.preview_url;
+                    });
+                    if (loadRevision !== imageLoadRevision) return;
+                    applyLoadedRecord(d, image, {
+                        kind: 'file', layer, handle,
+                        name: d.name || file.name.replace(/[.]png$/i, '')
+                    });
+                } catch (e) {
+                    alert(e.message);
+                }
+            }
+
+            async function overwriteReferenceFile() {
+                if (!loadedSource || loadedSource.kind !== 'file' || !loadedSource.handle) {
+                    alert('請先打開參考檔；若要另存新檔，請使用「儲存參考檔」');
+                    return;
+                }
+                const problem = referenceFileProblem();
+                if (problem) { alert(problem); return; }
+                if (!confirm(`確定要覆寫檔案「${loadedSource.handle.name}」？`)) return;
+                try {
+                    const handle = loadedSource.handle;
+                    if (await handle.queryPermission({mode: 'readwrite'}) !== 'granted') {
+                        await handle.requestPermission({mode: 'readwrite'});
+                    }
+                    const blob = await fetchReferenceFile(loadedSource.name);
+                    const writable = await handle.createWritable();
+                    await writable.write(blob);
+                    await writable.close();
+                    alert('已覆寫參考檔：' + handle.name);
+                } catch (e) {
+                    alert(e.message);
+                }
+            }
+
             function overwriteReference() {
                 if (!loadedSource || loadedSource.kind !== 'internal') {
                     alert('外部資料夾匯入的紀錄請使用「建立參考圖面（另存新檔）」');
@@ -687,6 +835,9 @@ def index():
                 if (!simulationFile) document.getElementById('overwriteReferenceBtn').disabled =
                     !(ready && !drawing && hasRegions && !analysisDirty && currentAnalysis &&
                       loadedSource && loadedSource.kind === 'internal');
+                if (!simulationFile) document.getElementById('overwriteReferenceFileBtn').disabled =
+                    !(ready && !drawing && hasRegions && !analysisDirty &&
+                      loadedSource && loadedSource.kind === 'file' && loadedSource.handle);
             }
 
             function regionsReady() {
@@ -1630,7 +1781,7 @@ def load_reference(layer):
                 os.unlink(created_path)
         return jsonify({"error": f"參考紀錄載入失敗: {e}"}), 400
 
-def write_reference_file(source, destination, regions, sample_id, name=None, created_at=None, thresholds=None):
+def build_reference_png(source, regions, sample_id, name=None, created_at=None, thresholds=None):
     with Image.open(source) as image:
         regions = validate_regions(regions, *image.size)
         saved_analysis = read_analysis(source)
@@ -1651,16 +1802,40 @@ def write_reference_file(source, destination, regions, sample_id, name=None, cre
             metadata.add_text('created_at', created_at or datetime.now(timezone.utc).isoformat())
         if saved_analysis:
             metadata.add_text('analysis', json.dumps(saved_analysis, ensure_ascii=False))
+        buffer = io.BytesIO()
+        image.convert('RGB').save(buffer, format='PNG', pnginfo=metadata)
+        return buffer.getvalue()
+
+def write_reference_file(source, destination, regions, sample_id, name=None, created_at=None, thresholds=None):
+    data = build_reference_png(source, regions, sample_id, name, created_at, thresholds)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=app.config['REFERENCE_FOLDER'], delete=False) as temporary:
+            temporary_path = temporary.name
+            temporary.write(data)
+        os.replace(temporary_path, destination)
         temporary_path = None
-        try:
-            with tempfile.NamedTemporaryFile(dir=app.config['REFERENCE_FOLDER'], delete=False) as temporary:
-                temporary_path = temporary.name
-                image.convert('RGB').save(temporary, format='PNG', pnginfo=metadata)
-            os.replace(temporary_path, destination)
-            temporary_path = None
-        finally:
-            if temporary_path and os.path.exists(temporary_path):
-                os.unlink(temporary_path)
+    finally:
+        if temporary_path and os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+@app.route('/reference/export', methods=['POST'])
+def export_reference():
+    data = request.get_json(silent=True) or {}
+    try:
+        name = data.get('name')
+        if name is not None:
+            if (not isinstance(name, str) or not name.strip() or len(name) > 100
+                    or any(ord(char) < 32 for char in name)):
+                raise ValueError('圖面名稱須為 1 至 100 字，不可包含控制字元')
+            name = name.strip()
+        sample_id = validate_sample_id(data.get('sample_id', ''))
+        png = build_reference_png(analysis_source(data.get('filepath', '')), data.get('regions'),
+                                  sample_id, name, thresholds=data.get('thresholds'))
+        return send_file(io.BytesIO(png), mimetype='image/png', as_attachment=True,
+                         download_name='reference.png')
+    except (OSError, KeyError, TypeError, ValueError) as e:
+        return jsonify({"error": f"匯出參考檔失敗: {e}"}), 400
 
 @app.route('/reference', methods=['POST'])
 def create_reference():

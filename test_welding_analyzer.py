@@ -768,6 +768,26 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertIn('尚未保存判定門檻', result.get_json()['error'])
 
 
+    def test_exported_reference_file_round_trips_through_import(self):
+        uploaded = self.upload_large_texture().get_json()
+        geometry = {'mode': 'ring', 'sample': {'x': 0, 'y': 0, 'w': 200, 'h': 200},
+                    'weld': [{'x': 25, 'y': 25, 'w': 150, 'h': 150}, {'x': 75, 'y': 75, 'w': 50, 'h': 50}]}
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], geometry,
+                                              dict(welding_analyzer.DEFAULT_THRESHOLDS, brazing_rate_min=90)).status_code, 200)
+        exported = self.client.post('/reference/export', json={
+            'filepath': uploaded['filepath'], 'regions': geometry, 'sample_id': 'EX-1', 'name': 'ring file'})
+        self.assertEqual(exported.status_code, 200, exported.get_json())
+        self.assertEqual(exported.mimetype, 'image/png')
+        imported = self.client.post('/reference/SP/import', data={
+            'file': (io.BytesIO(exported.data), 'ring.png')}, content_type='multipart/form-data')
+        self.assertEqual(imported.status_code, 200, imported.get_json())
+        data = imported.get_json()
+        self.assertEqual(data['regions'], geometry)
+        self.assertEqual((data['name'], data['sample_id']), ('ring file', 'EX-1'))
+        self.assertEqual(data['analysis']['thresholds']['brazing_rate_min'], 90)
+        self.assertEqual(self.client.post('/reference/export', json={
+            'filepath': uploaded['filepath'], 'regions': geometry, 'name': ' '}).status_code, 400)
+
     def test_import_reads_external_png_and_overwrite_updates_only_its_record(self):
         uploaded = self.upload_large_texture().get_json()
         regions = [{'x': 10, 'y': 10, 'w': 80, 'h': 180},
