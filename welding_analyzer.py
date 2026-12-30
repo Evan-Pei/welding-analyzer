@@ -2142,8 +2142,11 @@ def simulate():
         generated, weld_similarity = simulate_weld(original, selected_pixels)
         if isinstance(regions, dict):
             sample_mask = polygon_mask(regions['sample'], original.shape[1], original.shape[0])
-            outside = ~sample_mask & ~selected_pixels
-            inside = sample_mask & ~selected_pixels
+            hole = np.zeros(original.shape[:2], dtype=bool)
+            if regions['mode'] == 'ring':
+                hole = polygon_mask(regions['weld'][1], original.shape[1], original.shape[0]) & ~selected_pixels
+            outside = (~sample_mask & ~selected_pixels) | hole
+            inside = sample_mask & ~selected_pixels & ~hole
             if outside.any():
                 generated[outside] = generate_background(original, outside)[0][outside]
             if inside.any():
