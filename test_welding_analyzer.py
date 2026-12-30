@@ -308,18 +308,22 @@ class ImageWorkflowTests(unittest.TestCase):
         expected[5:35, 5:35] = True
         expected[15:25, 15:25] = False
 
+        covered = np.zeros((40, 40), dtype=bool)
+
         def weld(image, mask):
             np.testing.assert_array_equal(mask, expected)
             return image.copy(), 90.0
 
-        def background(image, mask):
-            np.testing.assert_array_equal(mask, ~expected)
+        def background(image, mask, band=None, target_difference=None):
+            self.assertFalse(np.any(covered & mask))
+            covered[...] |= mask
             return image.copy(), 80.0
 
         with patch.object(welding_analyzer, 'simulate_weld', side_effect=weld), \
              patch.object(welding_analyzer, 'generate_background', side_effect=background):
             response = self.client.post('/simulate', json={'layer': 'SP', 'reference_id': created['id']})
         self.assertEqual(response.status_code, 200, response.get_json())
+        np.testing.assert_array_equal(covered, ~expected)
 
     def test_simulation_rejects_unknown_layer(self):
         response = self.client.post('/simulate', json={

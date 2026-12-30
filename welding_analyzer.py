@@ -1703,6 +1703,12 @@ def geometry_mask(geometry, width, height):
             mask[y1:y2, x1:x2] |= selected
     return mask
 
+def polygon_mask(region, width, height):
+    mask = np.zeros((height, width), dtype=bool)
+    (x1, y1, x2, y2), selected = region_mask(region)
+    mask[y1:y2, x1:x2] = selected
+    return mask
+
 def regions_equal(first, second):
     if isinstance(first, dict) != isinstance(second, dict):
         return False
@@ -1990,11 +1996,11 @@ def near_contour(pixels, threshold=48, radius=2):
         edge = grown
     return edge
 
-def generate_region(original, mask, is_weld, rng=None, target_difference=None, candidates=None):
+def generate_region(original, mask, is_weld, rng=None, target_difference=None, candidates=None, band=None):
     if not mask.any():
         return original.copy(), None
     rng = rng if rng is not None else np.random.default_rng()
-    lower, upper = (93, 99) if is_weld else (95, 99)
+    lower, upper = band or ((93, 99) if is_weld else (95, 99))
     if target_difference is None:
         target_difference = rng.uniform(0.01, 0.05)
     frozen_map = near_contour(original)
@@ -2108,8 +2114,8 @@ def simulate_weld(original, selected, rng=None):
         return best
     raise ValueError('無法同時縮小焊接區紅橘面積及維持 95～99% RGB 近似度')
 
-def generate_background(original, mask):
-    return generate_region(original, mask, False)
+def generate_background(original, mask, band=None, target_difference=None):
+    return generate_region(original, mask, False, None, target_difference, None, band)
 
 @app.route('/simulate', methods=['POST'])
 def simulate():
@@ -2134,8 +2140,21 @@ def simulate():
             original = np.array(image.convert('RGB'))
         selected_pixels = geometry_mask(regions, original.shape[1], original.shape[0])
         generated, weld_similarity = simulate_weld(original, selected_pixels)
-        background, background_similarity = generate_background(original, ~selected_pixels)
-        generated[~selected_pixels] = background[~selected_pixels]
+        if isinstance(regions, dict):
+            sample_mask = polygon_mask(regions['sample'], original.shape[1], original.shape[0])
+            outside = ~sample_mask & ~selected_pixels
+            inside = sample_mask & ~selected_pixels
+            if outside.any():
+                generated[outside] = generate_background(original, outside)[0][outside]
+            if inside.any():
+                inside_rng = np.random.default_rng()
+                generated[inside] = generate_background(
+                    original, inside, band=(98, 99), target_difference=inside_rng.uniform(0.01, 0.02))[0][inside]
+            background_similarity = rgb_similarity(original[~selected_pixels], generated[~selected_pixels]) \
+                if (~selected_pixels).any() else None
+        else:
+            background, background_similarity = generate_background(original, ~selected_pixels)
+            generated[~selected_pixels] = background[~selected_pixels]
         similarity = rgb_similarity(original, generated)
         simulated_rate = int(np.random.default_rng().integers(8800, 9801)) / 100
         filename = f'simulated-{layer}-{uuid.uuid4().hex}.png'
