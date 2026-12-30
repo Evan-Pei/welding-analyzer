@@ -1996,62 +1996,82 @@ def generate_region(original, mask, is_weld, rng=None, target_difference=None, c
     lower, upper = (80, 97) if is_weld else (70, 80)
     if target_difference is None:
         target_difference = rng.uniform(0.05, 0.10) if is_weld else rng.uniform(0.22, 0.28)
+    frozen_map = near_contour(original)
     for attempt in range(12):
-        attempt_candidates = candidates or (1 if is_weld else (2 if attempt < 6 else 4))
-        generated, similarity = _relocate_region(original, mask, rng, target_difference, attempt_candidates)
+        attempt_candidates = candidates or (1 if is_weld else (4 if attempt < 6 else 8))
+        generated, similarity = _relocate_region(original, mask, rng, target_difference, attempt_candidates, frozen_map)
         if generated is not None and lower <= similarity <= upper:
             return generated, similarity
     raise ValueError(f'無法在不產生新顏色的前提下，產生符合 {lower}～{upper}% RGB 近似度的區域')
 
-def _relocate_region(original, mask, rng, target_difference, candidates=1):
+def _relocate_region(original, mask, rng, target_difference, candidates=1, frozen_map=None):
     height, width = original.shape[:2]
     grid_height, grid_width = max(2, min(16, height // 32)), max(2, min(16, width // 32))
     ys, xs = np.nonzero(mask)
     count_total = len(ys)
-    frozen_map = near_contour(original)
+    if frozen_map is None:
+        frozen_map = near_contour(original)
+    eligible_map = mask & ~frozen_map
     frozen = frozen_map[ys, xs]
-    source = original[ys, xs].astype(np.int16)
+    flat = original.reshape(-1, 3).astype(np.int16)
+    source = flat[ys * width + xs]
     fields = []
     for _ in range(candidates):
         noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
-        fields.append(np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC)))
-    order = np.argsort(-fields[0][ys, xs, 2].astype(np.int16), kind='stable')
-
-    def displaced(field, radius):
-        offsets = (field[ys, xs].astype(np.float64) - 127.5) / 127.5
-        sx0 = np.clip(xs + np.rint(offsets[:, 0] * radius).astype(int), 0, width - 1)
-        sy0 = np.clip(ys + np.rint(offsets[:, 1] * radius).astype(int), 0, height - 1)
-        movable = mask[sy0, sx0] & ~frozen & ~frozen_map[sy0, sx0]
-        return sx0, sy0, movable
+        field = np.asarray(Image.fromarray(noise).resize((width, height), Image.BICUBIC))
+        offsets = (field[ys, xs].astype(np.float32) - 127.5) / 127.5
+        fields.append(offsets)
+    order = np.argsort(-(fields[0][:, 2] * 127.5 + 127.5).astype(np.int16))
 
     def best_candidates(radius):
-        best_difference = np.zeros(count_total)
+        best_difference = np.zeros(count_total, dtype=np.float32)
         best_sx, best_sy = xs.copy(), ys.copy()
-        for field in fields:
-            sx0, sy0, movable = displaced(field, radius)
+        for offsets in fields:
+            sx0 = np.clip(xs + np.rint(offsets[:, 0] * radius).astype(np.intp), 0, width - 1)
+            sy0 = np.clip(ys + np.rint(offsets[:, 1] * radius).astype(np.intp), 0, height - 1)
+            movable = eligible_map[sy0, sx0] & ~frozen
+            moved_flat = flat[sy0 * width + sx0]
             difference = np.where(
-                movable, np.abs(original[sy0, sx0].astype(np.int16) - source).mean(axis=1) / 255, 0.0)
+                movable, np.abs(moved_flat - source).sum(axis=1, dtype=np.float32) / (3 * 255), 0.0)
             better = difference > best_difference
             best_difference[better] = difference[better]
             best_sx[better], best_sy[better] = sx0[better], sy0[better]
         return best_difference, best_sx, best_sy
 
-    best, best_error, best_arrays = None, float('inf'), None
+    sample_size = min(count_total, 150_000)
+    sample = np.sort(rng.integers(0, count_total, sample_size))
+    sub_order = np.argsort(-(fields[0][sample, 2] * 127.5 + 127.5).astype(np.int16))
+
+    def sample_candidates(radius):
+        best_difference = np.zeros(sample_size, dtype=np.float32)
+        best_sx, best_sy = xs[sample].copy(), ys[sample].copy()
+        for offsets in fields:
+            off = offsets[sample]
+            sx0 = np.clip(xs[sample] + np.rint(off[:, 0] * radius).astype(np.intp), 0, width - 1)
+            sy0 = np.clip(ys[sample] + np.rint(off[:, 1] * radius).astype(np.intp), 0, height - 1)
+            movable = eligible_map[sy0, sx0] & ~frozen[sample]
+            difference = np.where(
+                movable, np.abs(flat[sy0 * width + sx0] - source[sample]).sum(axis=1, dtype=np.float32) / (3 * 255), 0.0)
+            better = difference > best_difference
+            best_difference[better] = difference[better]
+            best_sx[better], best_sy[better] = sx0[better], sy0[better]
+        return best_difference, best_sx, best_sy
+
+    best, best_error = None, float('inf')
     for radius in (2, 8, 32, 128, 384):
-        arrays = best_candidates(radius)
-        pixel_difference = arrays[0]
-        cumulative = np.cumsum(pixel_difference[order]) / count_total
+        sample_difference = sample_candidates(radius)[0]
+        cumulative = np.cumsum(sample_difference[sub_order]) / sample_size
         k = int(np.searchsorted(cumulative, target_difference))
-        for count in {min(k, count_total), min(k + 1, count_total)}:
+        for count in {min(k, sample_size), min(k + 1, sample_size)}:
             difference = cumulative[count - 1] if count else 0.0
             if abs(difference - target_difference) < best_error:
-                best_error, best, best_arrays = abs(difference - target_difference), (radius, count), arrays
+                best_error, best = abs(difference - target_difference), (radius, count / sample_size)
     if best is None:
         return None, None
-    _, count = best
-    pixel_difference, sx0, sy0 = best_arrays
+    radius, fraction = best
+    pixel_difference, sx0, sy0 = best_candidates(radius)
     moved = np.zeros(count_total, dtype=bool)
-    moved[order[:count]] = True
+    moved[order[:int(round(fraction * count_total))]] = True
     moved &= pixel_difference > 0
     sx = np.where(moved, sx0, xs)
     sy = np.where(moved, sy0, ys)
