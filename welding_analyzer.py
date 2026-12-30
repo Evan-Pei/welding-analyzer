@@ -1966,7 +1966,9 @@ def adjust_weld_warm_area(original, generated, selected, rng):
         if excess:
             remaining = np.flatnonzero((current_warm & reference_warm & movable).reshape(-1))
             changed = rng.choice(remaining, min(excess, len(remaining)), replace=False)
-            pool_mask = movable & ~warm_pixel_mask(original)
+            pool_mask = movable & ~warm_pixel_mask(original) & ~(original.max(axis=2) < 30)
+            if not pool_mask.any():
+                pool_mask = movable & ~warm_pixel_mask(original)
             if not pool_mask.any():
                 pool_mask = ~warm_pixel_mask(original)
             if not pool_mask.any():
@@ -2006,12 +2008,12 @@ def generate_region(original, mask, is_weld, rng=None, target_difference=None, c
     frozen_map = near_contour(original)
     for attempt in range(12):
         attempt_candidates = candidates or (1, 1, 2, 2, 4, 4, 8, 8, 16, 16, 16, 16)[attempt]
-        generated, similarity = _relocate_region(original, mask, rng, target_difference, attempt_candidates, frozen_map)
+        generated, similarity = _relocate_region(original, mask, rng, target_difference, attempt_candidates, frozen_map, dark_guard=is_weld)
         if generated is not None and lower <= similarity <= upper:
             return generated, similarity
     raise ValueError(f'無法在不產生新顏色的前提下，產生符合 {lower}～{upper}% RGB 近似度的區域')
 
-def _relocate_region(original, mask, rng, target_difference, candidates=1, frozen_map=None):
+def _relocate_region(original, mask, rng, target_difference, candidates=1, frozen_map=None, dark_guard=False):
     height, width = original.shape[:2]
     grid_height, grid_width = max(2, min(16, height // 32)), max(2, min(16, width // 32))
     ys, xs = np.nonzero(mask)
@@ -2022,6 +2024,8 @@ def _relocate_region(original, mask, rng, target_difference, candidates=1, froze
     frozen = frozen_map[ys, xs]
     flat = original.reshape(-1, 3).astype(np.int16)
     source = flat[ys * width + xs]
+    dark_flat = (original.max(axis=2) < 30).reshape(-1)
+    source_dark = dark_flat[ys * width + xs]
     fields = []
     for _ in range(candidates):
         noise = rng.integers(0, 256, (grid_height, grid_width, 3), dtype=np.uint8)
@@ -2037,6 +2041,8 @@ def _relocate_region(original, mask, rng, target_difference, candidates=1, froze
             sx0 = np.clip(xs + np.rint(offsets[:, 0] * radius).astype(np.intp), 0, width - 1)
             sy0 = np.clip(ys + np.rint(offsets[:, 1] * radius).astype(np.intp), 0, height - 1)
             movable = eligible_map[sy0, sx0] & ~frozen
+            if dark_guard:
+                movable &= dark_flat[sy0 * width + sx0] == source_dark
             moved_flat = flat[sy0 * width + sx0]
             difference = np.where(
                 movable, np.abs(moved_flat - source).sum(axis=1, dtype=np.float32) / (3 * 255), 0.0)
@@ -2057,6 +2063,8 @@ def _relocate_region(original, mask, rng, target_difference, candidates=1, froze
             sx0 = np.clip(xs[sample] + np.rint(off[:, 0] * radius).astype(np.intp), 0, width - 1)
             sy0 = np.clip(ys[sample] + np.rint(off[:, 1] * radius).astype(np.intp), 0, height - 1)
             movable = eligible_map[sy0, sx0] & ~frozen[sample]
+            if dark_guard:
+                movable &= dark_flat[sy0 * width + sx0] == source_dark[sample]
             difference = np.where(
                 movable, np.abs(flat[sy0 * width + sx0] - source[sample]).sum(axis=1, dtype=np.float32) / (3 * 255), 0.0)
             better = difference > best_difference
@@ -2094,24 +2102,29 @@ def simulate_weld(original, selected, rng=None):
     if not selected.any():
         raise ValueError('焊接區域沒有像素')
     rng = rng if rng is not None else np.random.default_rng()
-    target = rng.uniform(0.01, 0.05)
+    target = rng.uniform(0.015, 0.025)
     best, best_gap = None, float('inf')
+    fallback, fallback_gap = None, float('inf')
     frozen_map = near_contour(original)
     for attempt in range(20):
         candidates = (1, 1, 2, 2, 4, 4, 8, 8, 16, 16, 16, 16)[min(attempt, 11)]
-        generated, _ = _relocate_region(original, selected, rng, target, candidates, frozen_map)
+        generated, _ = _relocate_region(original, selected, rng, target, candidates, frozen_map, dark_guard=attempt < 10)
         if generated is None:
             target = min(0.2, target + 0.002)
             continue
         generated = adjust_weld_warm_area(original, generated, selected, rng)
         similarity = rgb_similarity(original[selected], generated[selected])
-        if 95 <= similarity <= 99 and abs(similarity - 97) < best_gap:
-            best, best_gap = (generated, similarity), abs(similarity - 97)
-        if best_gap <= 1:
+        if 97 <= similarity <= 99 and abs(similarity - 98) < best_gap:
+            best, best_gap = (generated, similarity), abs(similarity - 98)
+        if 95 <= similarity <= 99 and abs(similarity - 98) < fallback_gap:
+            fallback, fallback_gap = (generated, similarity), abs(similarity - 98)
+        if best_gap <= 0.5:
             break
-        target = min(0.2, max(0.005, target + (similarity - 97) / 200))
+        target = min(0.2, max(0.005, target + (similarity - 98) / 200))
     if best is not None:
         return best
+    if fallback is not None:
+        return fallback
     raise ValueError('無法同時縮小焊接區紅橘面積及維持 95～99% RGB 近似度')
 
 def generate_background(original, mask, band=None, target_difference=None):
