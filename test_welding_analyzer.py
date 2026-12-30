@@ -325,6 +325,23 @@ class ImageWorkflowTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_json())
         np.testing.assert_array_equal(covered, ~expected)
 
+    def test_simulation_uses_opened_reference_file_instead_of_layer_record(self):
+        uploaded = self.upload_large_texture().get_json()
+        first = [{'x': 10, 'y': 10, 'w': 80, 'h': 180}, {'x': 110, 'y': 10, 'w': 80, 'h': 180}]
+        second = [{'x': 20, 'y': 20, 'w': 60, 'h': 160}, {'x': 120, 'y': 20, 'w': 60, 'h': 160}]
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], first).status_code, 200)
+        first_id = self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': first, 'name': 'first'}).get_json()['id']
+        self.assertEqual(self.save_thresholds(uploaded['filepath'], second).status_code, 200)
+        self.assertEqual(self.client.post('/reference', json={
+            'filepath': uploaded['filepath'], 'layer': 'SP', 'regions': second, 'name': 'second'}).status_code, 200)
+        opened = self.client.post('/reference/SP/load', json={'reference_id': first_id}).get_json()
+        simulated = self.client.post('/simulate', json={'layer': 'SP', 'filepath': opened['filepath']})
+        self.assertEqual(simulated.status_code, 200, simulated.get_json())
+        self.assertEqual(simulated.get_json()['regions'], first)
+        missing = self.client.post('/simulate', json={'layer': 'SP', 'filepath': 'uploads/missing.png'})
+        self.assertEqual(missing.status_code, 400)
+
     def test_simulation_rejects_unknown_layer(self):
         response = self.client.post('/simulate', json={
             'layer': 'unknown',

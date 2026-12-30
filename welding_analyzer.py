@@ -799,11 +799,11 @@ def index():
                 fetch('/simulate', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({
+                    body: JSON.stringify(Object.assign({
                         layer: document.getElementById('layerSelect').value,
                         reference_id: document.getElementById('referenceSelect').value,
                         sample_id: document.getElementById('sampleId').value.trim() || 'N/A'
-                    })
+                    }, loadedSource && filepath ? {filepath: filepath} : {}))
                 })
                 .then(r => r.json().then(d => {
                     if (!r.ok) throw new Error(d.error || '模擬出圖失敗');
@@ -2121,11 +2121,19 @@ def generate_background(original, mask, band=None, target_difference=None):
 def simulate():
     data = request.get_json(silent=True) or {}
     layer = data.get('layer')
-    reference = reference_path(layer, data.get('reference_id'))
-    if not reference:
+    if not reference_path(layer):
         return jsonify({"error": "層別或參考紀錄 ID 無效"}), 400
-    if not os.path.isfile(reference):
-        return jsonify({"error": f"{layer} 尚未建立參考圖面"}), 404
+    if data.get('filepath'):
+        try:
+            reference = analysis_source(data['filepath'])
+        except ValueError:
+            return jsonify({"error": "參考檔無效，請重新打開參考檔"}), 400
+    else:
+        reference = reference_path(layer, data.get('reference_id'))
+        if not reference:
+            return jsonify({"error": "層別或參考紀錄 ID 無效"}), 400
+        if not os.path.isfile(reference):
+            return jsonify({"error": f"{layer} 尚未建立參考圖面"}), 404
     try:
         supplied_sample_id = validate_sample_id(data['sample_id']) if 'sample_id' in data else None
         with Image.open(reference) as image:
