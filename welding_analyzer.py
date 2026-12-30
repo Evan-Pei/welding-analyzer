@@ -1947,29 +1947,30 @@ def warm_pixel_mask(pixels):
 def adjust_weld_warm_area(original, generated, selected, rng):
     reference_warm = selected & warm_pixel_mask(original)
     current_warm = selected & warm_pixel_mask(generated)
+    movable = selected & ~near_contour(original)
     target = (int(reference_warm.sum()) * 9 + 5) // 10
     current_count = int(current_warm.sum())
     output = generated.copy()
     if current_count > target:
         excess = current_count - target
-        newly_warm = np.flatnonzero(current_warm & ~reference_warm)
+        newly_warm = np.flatnonzero((current_warm & ~reference_warm & movable).reshape(-1))
         changed = rng.choice(newly_warm, min(excess, len(newly_warm)), replace=False)
         output.reshape(-1, 3)[changed] = original.reshape(-1, 3)[changed]
         excess -= len(changed)
         if excess:
-            remaining = np.flatnonzero(current_warm & reference_warm)
-            changed = rng.choice(remaining, excess, replace=False)
-            pool_mask = selected & ~warm_pixel_mask(original)
+            remaining = np.flatnonzero((current_warm & reference_warm & movable).reshape(-1))
+            changed = rng.choice(remaining, min(excess, len(remaining)), replace=False)
+            pool_mask = movable & ~warm_pixel_mask(original)
             if not pool_mask.any():
                 pool_mask = ~warm_pixel_mask(original)
             if not pool_mask.any():
                 raise ValueError('圖面沒有可用的非紅橘色，無法縮小紅橘面積')
             pool = np.flatnonzero(pool_mask.reshape(-1))
             pixels = output.reshape(-1, 3)
-            pixels[changed] = original.reshape(-1, 3)[rng.choice(pool, excess, replace=len(pool) < excess)]
+            pixels[changed] = original.reshape(-1, 3)[rng.choice(pool, len(changed), replace=len(pool) < len(changed))]
     elif current_count < target:
-        candidates = np.flatnonzero(reference_warm & ~current_warm)
-        changed = rng.choice(candidates, target - current_count, replace=False)
+        candidates = np.flatnonzero((reference_warm & ~current_warm & movable).reshape(-1))
+        changed = rng.choice(candidates, min(target - current_count, len(candidates)), replace=False)
         output.reshape(-1, 3)[changed] = original.reshape(-1, 3)[changed]
     return output
 
@@ -1993,12 +1994,12 @@ def generate_region(original, mask, is_weld, rng=None, target_difference=None, c
     if not mask.any():
         return original.copy(), None
     rng = rng if rng is not None else np.random.default_rng()
-    lower, upper = (80, 97) if is_weld else (70, 80)
+    lower, upper = (93, 99) if is_weld else (95, 99)
     if target_difference is None:
-        target_difference = rng.uniform(0.05, 0.10) if is_weld else rng.uniform(0.22, 0.28)
+        target_difference = rng.uniform(0.01, 0.05)
     frozen_map = near_contour(original)
     for attempt in range(12):
-        attempt_candidates = candidates or (1 if is_weld else (4 if attempt < 6 else 8))
+        attempt_candidates = candidates or (1, 1, 2, 2, 4, 4, 8, 8, 16, 16, 16, 16)[attempt]
         generated, similarity = _relocate_region(original, mask, rng, target_difference, attempt_candidates, frozen_map)
         if generated is not None and lower <= similarity <= upper:
             return generated, similarity
@@ -2087,24 +2088,25 @@ def simulate_weld(original, selected, rng=None):
     if not selected.any():
         raise ValueError('焊接區域沒有像素')
     rng = rng if rng is not None else np.random.default_rng()
-    target = rng.uniform(0.05, 0.10)
+    target = rng.uniform(0.01, 0.05)
     best, best_gap = None, float('inf')
+    frozen_map = near_contour(original)
     for attempt in range(20):
-        try:
-            generated, _ = generate_weld(original, selected, rng, target, (1, 2, 2, 4, 4, 8, 8, 16)[min(attempt, 7)])
-        except ValueError:
-            target = min(0.2, target + 0.005)
+        candidates = (1, 1, 2, 2, 4, 4, 8, 8, 16, 16, 16, 16)[min(attempt, 11)]
+        generated, _ = _relocate_region(original, selected, rng, target, candidates, frozen_map)
+        if generated is None:
+            target = min(0.2, target + 0.002)
             continue
         generated = adjust_weld_warm_area(original, generated, selected, rng)
         similarity = rgb_similarity(original[selected], generated[selected])
-        if 90 <= similarity <= 95 and abs(similarity - 92.5) < best_gap:
-            best, best_gap = (generated, similarity), abs(similarity - 92.5)
-        if best_gap <= 1.5:
+        if 95 <= similarity <= 99 and abs(similarity - 97) < best_gap:
+            best, best_gap = (generated, similarity), abs(similarity - 97)
+        if best_gap <= 1:
             break
-        target = min(0.2, max(0.03, target + (similarity - 92.5) / 200))
+        target = min(0.2, max(0.005, target + (similarity - 97) / 200))
     if best is not None:
         return best
-    raise ValueError('無法同時縮小焊接區紅橘面積及維持 90～95% RGB 近似度')
+    raise ValueError('無法同時縮小焊接區紅橘面積及維持 95～99% RGB 近似度')
 
 def generate_background(original, mask):
     return generate_region(original, mask, False)
